@@ -345,7 +345,13 @@ class InFlightConvergence(Scenario, Generic[HandleT, ValueT, ObservationT]):
     no_transport_because: str = Field(
         default="", description="Domain reason notification-loss/redelivery histories are inapplicable."
     )
-    no_repair_because: str = Field(default="", description="Domain reason retirement has no external repair seam.")
+    late_write_repair: bool = Field(
+        default=True,
+        description="Late completion can overwrite provider state; false for append-only notifications.",
+    )
+    no_repair_because: str = Field(
+        default="", description="Domain reason late-write or retirement repair does not apply."
+    )
 
     def histories(self) -> tuple[History, ...]:
         from .engine.catalog import in_flight_histories
@@ -362,6 +368,7 @@ class InFlightConvergence(Scenario, Generic[HandleT, ValueT, ObservationT]):
             self.repair_triggers,
             self.recreation,
             self.rejected_retirement_seams,
+            late_write_repair=self.late_write_repair,
         )
 
     def limitations(self) -> Mapping[str, str]:
@@ -376,7 +383,7 @@ class InFlightConvergence(Scenario, Generic[HandleT, ValueT, ObservationT]):
             result["independent progress"] = self.no_independent_because
         if not self.transport:
             result["lost/duplicate notifications"] = self.no_transport_because
-        if self.retirement and not self.repair_seams:
+        if (self.retirement and not self.repair_seams) or not self.late_write_repair:
             result["repair fails once"] = self.no_repair_because
         if self.acknowledgement_only_seams and self.retirement and not self.replay_safe:
             result["acknowledgement without application"] = (

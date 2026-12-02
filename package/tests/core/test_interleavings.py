@@ -971,3 +971,23 @@ def test_provider_failure_accounting_requires_a_fault_in_the_current_call(inject
     with pytest.raises(ValueError, match="not a provider error"):
         with provider.explained_failures(TimeoutError):
             raise ValueError("not a provider error")
+
+
+def test_append_only_mode_preserves_all_nonrepair_histories():
+    from pydantic import ValidationError
+
+    ordinary = scenario()
+    append_only = ordinary.model_copy(
+        update={
+            "late_write_repair": False,
+            "no_repair_because": "Append-only messages cannot overwrite newer accepted notifications.",
+        }
+    )
+    append_only.validate_definition()
+    assert {h.id for h in ordinary.histories()} - {h.id for h in append_only.histories()} == {
+        "IF.repair-fails-once/write"
+    }
+    assert not ({h.id for h in append_only.histories()} - {h.id for h in ordinary.histories()})
+    assert "repair fails once" in append_only.limitations()
+    with pytest.raises(ValidationError, match="missing domain reason"):
+        type(ordinary).model_validate({**ordinary.model_dump(), "late_write_repair": False})
