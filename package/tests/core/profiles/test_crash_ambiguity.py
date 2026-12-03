@@ -266,3 +266,59 @@ def test_refusing_reapplication_by_raising_is_a_legitimate_design() -> None:
             return row.state
 
     assert_terminal_is_monotonic(_binding(_RaisesOnReapplication()))
+
+
+def test_clean_refusal_before_provider_call_accepts_retryable_and_rejects_stranded_ambiguity() -> None:
+    from pytest_obligation.models import ObligationContractDesignError
+    from pytest_obligation.profiles.crash_ambiguity import assert_clean_refusal_before_provider_call_stays_retryable
+
+    machine = _InMemoryMachine()
+    with pytest.raises(ObligationContractDesignError, match="refuse_before_provider_call"):
+        assert_clean_refusal_before_provider_call_stays_retryable(_binding(machine))
+
+    def clean_refusal(row_id: int, _token: UUID) -> None:
+        machine.rows[row_id].state = "READY"
+
+    assert_clean_refusal_before_provider_call_stays_retryable(
+        _binding(machine).model_copy(update={"refuse_before_provider_call": clean_refusal})
+    )
+
+    def buggy_pre_inserts_attempt(row_id: int, token: UUID) -> None:
+        machine.start_attempt(row_id, token)
+
+    with pytest.raises(AssertionError, match="pre-call refusal left an OPEN attempt"):
+        assert_clean_refusal_before_provider_call_stays_retryable(
+            _binding(machine).model_copy(update={"refuse_before_provider_call": buggy_pre_inserts_attempt})
+        )
+
+    def buggy_marks_unknown(row_id: int, _token: UUID) -> None:
+        machine.rows[row_id].state = "UNKNOWN"
+
+    with pytest.raises(AssertionError, match="pre-call refusal landed the row in 'UNKNOWN'"):
+        assert_clean_refusal_before_provider_call_stays_retryable(
+            _binding(machine).model_copy(update={"refuse_before_provider_call": buggy_marks_unknown})
+        )
+
+
+def test_post_call_validation_failure_accepts_ambiguity_and_rejects_blind_retry() -> None:
+    from pytest_obligation.models import ObligationContractDesignError
+    from pytest_obligation.profiles.crash_ambiguity import assert_post_call_validation_failure_leaves_ambiguity
+
+    machine = _InMemoryMachine()
+    with pytest.raises(ObligationContractDesignError, match="fail_classification_once"):
+        assert_post_call_validation_failure_leaves_ambiguity(_binding(machine))
+
+    def raising_classification(_row_id: int, _token: UUID) -> None:
+        raise ValueError("unexpected provider payload")
+
+    assert_post_call_validation_failure_leaves_ambiguity(
+        _binding(machine).model_copy(update={"fail_classification_once": raising_classification})
+    )
+
+    def buggy_retries_on_classification_error(row_id: int, _token: UUID) -> None:
+        machine.rows[row_id].state = "READY"
+
+    with pytest.raises(AssertionError, match="returned the row to ordinary due work"):
+        assert_post_call_validation_failure_leaves_ambiguity(
+            _binding(machine).model_copy(update={"fail_classification_once": buggy_retries_on_classification_error})
+        )

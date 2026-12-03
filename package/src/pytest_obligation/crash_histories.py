@@ -224,8 +224,19 @@ class HandoffHistory(ExpectedOutcome[HandleT, ObservationT]):
     recovery_ticks: tuple[Callable[[], object], ...] = ()
     #: Optional: what the histories leave, checked in the same run as the verdict.
     findings: Findings | None = None
+    #: Optional: independent expectations for the midway observation (before recovery)
+    #: at named fault histories (e.g. ``"worker died after commit 1"``). Every named
+    #: history must actually run, so fusing commits cannot silently drop a boundary.
+    expected_at_fault: dict[str, Any] = {}
+    #: Optional: minimum number of commits the transition must perform, preventing
+    #: commit fusion from silently deleting an intermediate crash boundary.
+    min_commits: int | None = None
 
     def model_post_init(self, _context: Any) -> None:
+        if self.min_commits is not None and self.min_commits < 1:
+            raise ObligationContractDesignError(
+                f"handoff {self.name!r} min_commits must be at least 1, got {self.min_commits!r}"
+            )
         for index, call in enumerate(self.external_calls):
             for other in self.external_calls[:index]:
                 if _same_seam(call, other):
@@ -631,6 +642,15 @@ def _run(
                 midway = history.observe(handle)
             else:
                 midway = history.observe(handle)
+            if label in history.expected_at_fault:
+                raw_expected = history.expected_at_fault[label]
+                expected_midway = raw_expected(handle) if callable(raw_expected) else raw_expected
+                assert_expected_outcome(
+                    f"{delivery.name}: handoff {history.name!r} — {label} before recovery",
+                    expected_midway,
+                    midway,
+                )
+            if not lose:
                 session.deliver()
             if history.recovery_ticks:
                 if not isinstance(session, RecoveryDeliverySession):
@@ -826,6 +846,12 @@ def crash_histories(delivery: Delivery, history: HandoffHistory[Any, Any]) -> li
         f"{delivery.name}: handoff {history.name!r} committed nothing the host's worker killer saw, so there is "
         f"no boundary to crash after. Bind a transition that commits on the connection the killer watches"
     )
+    if history.min_commits is not None:
+        assert counted.commits >= history.min_commits, (
+            f"{delivery.name}: handoff {history.name!r} committed {counted.commits} time(s), "
+            f"fewer than its declared min_commits={history.min_commits}. Fusing or skipping commits "
+            f"removed a required crash boundary"
+        )
     # An exercised seam cannot vouch for an unrelated, stale declaration.
     unused = [str(call) for index, call in enumerate(history.external_calls) if index not in counted.exercised]
     assert not unused, (
@@ -856,6 +882,14 @@ def crash_histories(delivery: Delivery, history: HandoffHistory[Any, Any]) -> li
                 f"histories are not reproducible"
             )
             runs.append(failed)
+    if history.expected_at_fault:
+        ran_labels = {run.label for run in runs}
+        missing = sorted(set(history.expected_at_fault) - ran_labels)
+        assert not missing, (
+            f"{delivery.name}: handoff {history.name!r} declares expected_at_fault for histories that "
+            f"never ran: {missing} (ran: {sorted(ran_labels)}). Fusing commits or dropping a seam "
+            f"removed a checked fault boundary"
+        )
     return runs
 
 

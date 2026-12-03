@@ -400,3 +400,92 @@ def test_documented_blind_spots_classify_as_the_docstring_says(sql: str, classif
 )
 def test_bare_identifiers_leaves_only_names_a_word_pattern_can_read(expression: str, bare: str) -> None:
     assert bare_identifiers(expression).startswith(bare)
+
+
+def test_autocommit_multi_table_cte_is_recorded_and_catches_deadlock_cycles(two_tables: None) -> None:
+    with record_lock_order("autocommit cte a->b") as forward, connection.cursor() as cursor:
+        cursor.execute(
+            'WITH locked_a AS (SELECT id FROM "lock_order_a" WHERE id = 1 FOR UPDATE), '
+            'updated_b AS (UPDATE "lock_order_b" SET id = 1 WHERE id IN (SELECT id FROM locked_a) RETURNING id) '
+            "SELECT id FROM updated_b"
+        )
+    with record_lock_order("autocommit cte b->a") as reverse, connection.cursor() as cursor:
+        cursor.execute(
+            'WITH locked_b AS (SELECT id FROM "lock_order_b" WHERE id = 1 FOR UPDATE), '
+            'updated_a AS (UPDATE "lock_order_a" SET id = 1 WHERE id IN (SELECT id FROM locked_b) RETURNING id) '
+            "SELECT id FROM updated_a"
+        )
+    assert [item.tables for item in forward.sequences] == [("lock_order_a", "lock_order_b")]
+    assert [item.tables for item in reverse.sequences] == [("lock_order_b", "lock_order_a")]
+    assert_consistent_lock_order(forward.sequences)
+    with pytest.raises(
+        AssertionError, match=r"(?s)(autocommit cte a->b.*autocommit cte b->a|autocommit cte b->a.*autocommit cte a->b)"
+    ):
+        assert_consistent_lock_order([*forward.sequences, *reverse.sequences])
+
+
+def test_autocommit_join_respects_skip_locked(two_tables: None) -> None:
+    with record_lock_order("autocommit join") as recorder, connection.cursor() as cursor:
+        cursor.execute(
+            'SELECT "lock_order_a".id FROM "lock_order_a" '
+            'INNER JOIN "lock_order_b" ON ("lock_order_a".id = "lock_order_b".id) '
+            'FOR UPDATE OF "lock_order_a" SKIP LOCKED'
+        )
+        # Single table in FOR UPDATE OF: no multi-table sequence.
+        assert recorder.sequences == []
+        cursor.execute(
+            'SELECT "lock_order_a".id FROM "lock_order_a" '
+            'INNER JOIN "lock_order_b" ON ("lock_order_a".id = "lock_order_b".id) '
+            "FOR UPDATE SKIP LOCKED"
+        )
+    assert [(item.tables, item.without_waiting) for item in recorder.sequences] == [
+        (("lock_order_a", "lock_order_b"), frozenset({"lock_order_a", "lock_order_b"}))
+    ]
+
+
+def test_set_autocommit_false_transactions_are_recorded(two_tables: None) -> None:
+    with record_lock_order("manual autocommit") as recorder:
+        transaction.set_autocommit(False)
+        try:
+            _lock("lock_order_a")
+            _lock("lock_order_b")
+            transaction.commit()
+            _lock("lock_order_b")
+            _lock("lock_order_a")
+            transaction.rollback()
+        finally:
+            transaction.set_autocommit(True)
+    assert [item.tables for item in recorder.sequences] == [
+        ("lock_order_a", "lock_order_b"),
+        ("lock_order_b", "lock_order_a"),
+    ]
+    with pytest.raises(AssertionError, match="deadlock"):
+        assert_consistent_lock_order(recorder.sequences)
+
+
+def test_raw_begin_commit_transactions_are_recorded_across_savepoints(two_tables: None) -> None:
+    with record_lock_order("raw sql tx") as recorder, connection.cursor() as cursor:
+        cursor.execute("BEGIN")
+        try:
+            cursor.execute('SELECT id FROM "lock_order_a" WHERE id = 1 FOR UPDATE')
+            cursor.execute("SAVEPOINT sp1")
+            cursor.execute("ROLLBACK TO SAVEPOINT sp1")
+            cursor.execute('SELECT id FROM "lock_order_b" WHERE id = 1 FOR UPDATE')
+            cursor.execute("COMMIT")
+        except Exception:
+            cursor.execute("ROLLBACK")
+            raise
+        cursor.execute("BEGIN")
+        try:
+            cursor.execute('SELECT id FROM "lock_order_b" WHERE id = 1 FOR UPDATE')
+            cursor.execute('SELECT id FROM "lock_order_a" WHERE id = 1 FOR UPDATE')
+            cursor.execute("ROLLBACK")
+        except Exception:
+            cursor.execute("ROLLBACK")
+            raise
+    assert [item.tables for item in recorder.sequences] == [
+        ("lock_order_a", "lock_order_b"),
+        ("lock_order_b", "lock_order_a"),
+    ]
+    with pytest.raises(AssertionError, match="deadlock"):
+        assert_consistent_lock_order(recorder.sequences)

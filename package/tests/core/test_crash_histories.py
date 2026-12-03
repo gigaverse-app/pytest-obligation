@@ -333,3 +333,46 @@ def test_downstream_recovery_is_production_bound(ledger_host: Host) -> None:
     history = _retry(ref.fail_with_atomic_handoff).model_copy(update={"recovery_ticks": (lambda: None,)})
     with pytest.raises(AssertionError, match="recovery_ticks"):
         assert_crash_at_every_commit_converges(ref.RETRY_DELIVERY, history)
+
+
+def test_expected_at_fault_checks_midway_state_before_recovery(ledger_host: Host) -> None:
+    # Before recovery runs, an atomic handoff committed the successor in REQUESTED state.
+    expected_midway = (ref.RETRYABLE_FAILED, (ref.REQUESTED,))
+    history = _retry(ref.fail_with_atomic_handoff).model_copy(
+        update={
+            "expected_at_fault": {
+                "worker died after commit 1": expected_midway,
+                "notifications lost": lambda _handle: expected_midway,
+            },
+            "min_commits": 1,
+        }
+    )
+    assert_crash_at_every_commit_converges(ref.RETRY_DELIVERY, history)
+
+
+def test_expected_at_fault_rejects_divergent_midway_state_even_when_final_converges(ledger_host: Host) -> None:
+    history = _retry(ref.fail_with_atomic_handoff).model_copy(
+        update={"expected_at_fault": {"worker died after commit 1": (ref.RETRYABLE_FAILED, ())}}
+    )
+    with pytest.raises(AssertionError, match="worker died after commit 1 before recovery") as error:
+        assert_crash_at_every_commit_converges(ref.RETRY_DELIVERY, history)
+    assert not isinstance(error.value, HistoriesDiverged)
+
+
+def test_expected_at_fault_fails_when_commit_fusion_removes_a_declared_boundary(ledger_host: Host) -> None:
+    # Atomic handoff commits once; pinning commit 2 catches when a 2-commit path is fused into 1.
+    history = _retry(ref.fail_with_atomic_handoff).model_copy(
+        update={"expected_at_fault": {"worker died after commit 2": (ref.RETRYABLE_FAILED, (ref.REQUESTED,))}}
+    )
+    with pytest.raises(AssertionError, match=r"histories that never ran.*worker died after commit 2"):
+        assert_crash_at_every_commit_converges(ref.RETRY_DELIVERY, history)
+
+
+def test_min_commits_rejects_fused_commit_count_and_invalid_values(ledger_host: Host) -> None:
+    from pytest_obligation.models import ObligationContractDesignError
+
+    with pytest.raises(ObligationContractDesignError, match="min_commits must be at least 1"):
+        _retry(ref.fail_with_atomic_handoff).model_copy(update={"min_commits": 0})
+    history = _retry(ref.fail_with_atomic_handoff).model_copy(update={"min_commits": 2})
+    with pytest.raises(AssertionError, match=r"committed 1 time\(s\), fewer than its declared min_commits=2"):
+        assert_crash_at_every_commit_converges(ref.RETRY_DELIVERY, history)

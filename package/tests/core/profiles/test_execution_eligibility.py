@@ -337,3 +337,37 @@ def test_candidate_sweep_must_preserve_the_actual_blocked_gate(fault, reason):
     reference = _GatesAfterSelecting(fault=fault)
     with pytest.raises(AssertionError, match=reason):
         assert_gate_is_recovered_by_the_contract_sweep(reference.binding(), reference.sweep())
+
+
+def test_empty_eligibility_selections_accept_empty_and_reject_errors_nonempty_or_writes() -> None:
+    from pytest_obligation.profiles.gated_execution import assert_empty_eligibility_selections_return_empty
+
+    reference = GateReference()
+    with pytest.raises(ObligationContractDesignError, match="declare empty_selections"):
+        assert_empty_eligibility_selections_return_empty(reference.binding())
+
+    with pytest.raises(ObligationContractDesignError, match="non-blank names"):
+        reference.binding().model_copy(update={"empty_selections": {" ": lambda: []}})
+
+    good = reference.binding().model_copy(update={"empty_selections": {"empty-gates": lambda: []}})
+    assert_empty_eligibility_selections_return_empty(good)
+    assert_blocked_gate_preserves_intent(good)
+
+    def crashes_on_empty() -> list[str]:
+        raise LookupError("EmptyResultSet leaked")
+
+    crashing = reference.binding().model_copy(update={"empty_selections": {"empty-gates": crashes_on_empty}})
+    with pytest.raises(AssertionError, match="empty-set selection 'empty-gates' raised LookupError"):
+        assert_blocked_gate_preserves_intent(crashing)
+
+    non_empty = reference.binding().model_copy(update={"empty_selections": {"empty-gates": lambda: ["leaked"]}})
+    with pytest.raises(AssertionError, match="returned \\['leaked'\\] instead of an empty result"):
+        assert_empty_eligibility_selections_return_empty(non_empty)
+
+    def mutates_on_empty() -> list[str]:
+        reference.mutations += 1
+        return []
+
+    mutating = reference.binding().model_copy(update={"empty_selections": {"empty-gates": mutates_on_empty}})
+    with pytest.raises(AssertionError, match="mutated durable state"):
+        assert_empty_eligibility_selections_return_empty(mutating)
