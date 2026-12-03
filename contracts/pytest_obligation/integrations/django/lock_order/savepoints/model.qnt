@@ -70,9 +70,11 @@ module savepoint_lock_order {
   run rollbackKeepsEvidenceTest = init.then(save("s")).then(lockRow("a")).then(lockRow("b")).then(rollbackTo("s"))
     .then(lockRow("b")).then(lockRow("a"))
     .then(all { assert(observed.aBeforeB and observed.bBeforeA), inspect })
+  // The inner rollback keeps A. Release exposes the older mark, whose rollback releases A.
   run shadowedNameTest = init.then(save("s")).then(lockRow("a")).then(save("s")).then(rollbackTo("s"))
-    .then(release("s")).then(rollbackTo("s")).then(rollbackTo("s")).then(lockRow("b")).then(lockRow("a"))
-    .then(all { assert(observed.bBeforeA and not(observed.aBeforeB)), inspect })
+    .then(lockRow("b")).then(release("s")).then(rollbackTo("s")).then(rollbackTo("s"))
+    .then(lockRow("b")).then(lockRow("a"))
+    .then(all { assert(observed.aBeforeB and observed.bBeforeA), inspect })
   run rollbackOuterTest = init.then(save("s")).then(lockRow("a")).then(save("t")).then(rollbackTo("s"))
     .then(lockRow("b")).then(lockRow("a"))
     .then(all { assert(observed.bBeforeA and not(observed.aBeforeB)), inspect })

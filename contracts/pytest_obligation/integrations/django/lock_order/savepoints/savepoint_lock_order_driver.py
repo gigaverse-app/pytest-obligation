@@ -23,7 +23,7 @@ class SavepointLockOrderDriver(ActionDriver):
     """Subclass this, implement each action against the real code, and read state back in observe()."""
 
     __quint_contract__ = "savepoint-lock-order"
-    __quint_fingerprint__ = "99121f3f9b5880703441efc4467f64d1eadd5ef342bd562744f197bea1f673f3"
+    __quint_fingerprint__ = "b206b3a04c6567faa389a1c2bae94d83336a3069dcec731bae0f464546d5776f"
     __quint_codegen_command__ = "pytest-quint-connect codegen quint-connect.json"
     __quint_actions__ = {
         "init": ("init", ()),
