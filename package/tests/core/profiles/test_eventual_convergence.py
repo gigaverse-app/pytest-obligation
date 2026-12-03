@@ -14,6 +14,7 @@ import pytest
 
 from pytest_obligation.profiles.eventual_convergence import (
     CONVERGENT_WRITE_PROOFS,
+    assert_concurrent_supersede_does_not_write,
     assert_convergence_bindings_are_production_bound,
     assert_convergent_write_contract,
     assert_current_snapshot_writes,
@@ -162,3 +163,72 @@ def test_an_already_settled_unsettled_fixture_is_refused() -> None:
     for proof in (assert_reapplication_is_a_no_op, assert_unsettled_state_converges):
         with pytest.raises(AssertionError, match="is_settled\\(\\) already accepts"):
             proof(binding)
+
+
+def test_concurrent_supersede_catches_toctou_worker_and_accepts_fenced_worker() -> None:
+    """A worker that checks staleness before writing passes sequential proofs and fails when interleaved."""
+
+    class _ToctouWorker(GuardedWorker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.after_check: Callable[[], None] | None = None
+
+        def run(self, snapshot_key: str) -> None:
+            if self.current_key != snapshot_key:
+                return
+            hook = self.after_check
+            self.after_check = None
+            if hook is not None:
+                hook()
+            # Unguarded write after check: overwrites state if supersede() landed during the gap.
+            self.published = f"result-from-{snapshot_key}"
+
+    # Sequential proofs pass on the TOCTOU worker!
+    assert_current_snapshot_writes(reference_snapshot_binding(_ToctouWorker()))
+    assert_superseded_snapshot_does_not_write(reference_snapshot_binding(_ToctouWorker()))
+
+    def _interleave_worker(
+        worker: _ToctouWorker,
+    ) -> Callable[[Callable[[], object], Callable[[], object]], tuple[object, object]]:
+        def interleave(first: Callable[[], object], second: Callable[[], object]) -> tuple[object, object]:
+            second_results: list[object] = []
+            worker.after_check = lambda: second_results.append(second())
+            first_result = first()
+            assert len(second_results) == 1
+            return (first_result, second_results[0])
+
+        return interleave
+
+    # Interleaving supersede() right between the staleness check and write catches the bug deterministically.
+    buggy = _ToctouWorker()
+    with pytest.raises(AssertionError, match="overwrote the superseded state"):
+        assert_concurrent_supersede_does_not_write(
+            reference_snapshot_binding(buggy).model_copy(update={"interleave_supersede": _interleave_worker(buggy)})
+        )
+
+    # A worker that guards the write itself (re-checking atomically at write time) passes.
+    class _FencedWorker(_ToctouWorker):
+        def run(self, snapshot_key: str) -> None:
+            if self.current_key != snapshot_key:
+                return
+            hook = self.after_check
+            self.after_check = None
+            if hook is not None:
+                hook()
+            if self.current_key == snapshot_key:
+                self.published = f"result-from-{snapshot_key}"
+
+    fenced = _FencedWorker()
+    assert_concurrent_supersede_does_not_write(
+        reference_snapshot_binding(fenced).model_copy(update={"interleave_supersede": _interleave_worker(fenced)})
+    )
+
+
+def test_concurrent_supersede_fails_positive_control_when_interleaver_skips_supersede() -> None:
+    binding = reference_snapshot_binding().model_copy(
+        update={
+            "interleave_supersede": lambda first, _second: (first(), None),
+        }
+    )
+    with pytest.raises(AssertionError, match="returned without running supersede"):
+        assert_concurrent_supersede_does_not_write(binding)

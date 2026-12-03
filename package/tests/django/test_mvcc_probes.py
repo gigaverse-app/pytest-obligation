@@ -11,15 +11,29 @@ Every test runs against real PostgreSQL concurrency:
   owned columns preserves the concurrent edit.
 """
 
+import re
 from collections.abc import Iterator
+from uuid import UUID, uuid4
 
 import pytest
 from django.db import connection, transaction
 
 from pytest_obligation.crash_histories import ExternalCall
 from pytest_obligation.integrations.django.mvcc_probes import (
+    django_sql_interleaver,
+    interleave_at_sql_boundary,
     probe_concurrent_column_edit,
     probe_lock_wait_freshness,
+)
+from pytest_obligation.profiles.bounded_ownership import (
+    FencedOwnership,
+    assert_claim_is_exclusive_across_connections,
+)
+from pytest_obligation.profiles.eventual_convergence import (
+    SupersededSnapshot,
+    assert_concurrent_supersede_does_not_write,
+    assert_current_snapshot_writes,
+    assert_superseded_snapshot_does_not_write,
 )
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -245,3 +259,159 @@ def test_awaiting_a_deferred_result_after_probe_exit_cannot_edit_the_next_arrang
         )
     asyncio.run(pending.pop())
     assert events == ["effect"]
+
+
+def _reset_mvcc_parent(*, status: str = "ready", note: str = "v1") -> None:
+    with connection.cursor() as cursor:
+        cursor.execute('UPDATE "mvcc_parent" SET status = %s, note = %s WHERE id = 1', [status, note])
+
+
+def _ownership_for_claim(
+    claim: object,
+    *,
+    match: str = 'FROM "mvcc_parent"',
+) -> FencedOwnership:
+    return FencedOwnership(
+        name="mvcc-claim",
+        make_claimable=lambda: _reset_mvcc_parent(status="ready", note="v1"),
+        claim=claim,  # type: ignore[arg-type]
+        fenced_write=lambda _row, _token: True,
+        renew_lease=lambda _row, _token: True,
+        expire_lease=lambda _row: None,
+        reclaim_stalled=lambda _row: None,
+        claim_interleaver=django_sql_interleaver(match=match),
+    )
+
+
+def _make_claim(select_sql: str):
+    def claim() -> tuple[int, UUID] | None:
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute(select_sql)
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            row_id = int(row[0])
+            token = uuid4()
+            cursor.execute(
+                "UPDATE \"mvcc_parent\" SET status = 'claimed', note = %s WHERE id = %s",
+                [str(token), row_id],
+            )
+            return (row_id, token)
+
+    return claim
+
+
+def test_sql_boundary_interleaver_catches_non_atomic_claim_and_accepts_row_locked_claims(
+    mvcc_tables: None,
+) -> None:
+    buggy_claim = _make_claim("SELECT id FROM \"mvcc_parent\" WHERE status = 'ready' LIMIT 1")
+    with pytest.raises(AssertionError, match="2 of 2 concurrent claims won"):
+        assert_claim_is_exclusive_across_connections(_ownership_for_claim(buggy_claim))
+
+    skip_locked_claim = _make_claim(
+        "SELECT id FROM \"mvcc_parent\" WHERE status = 'ready' FOR UPDATE SKIP LOCKED LIMIT 1"
+    )
+    assert_claim_is_exclusive_across_connections(_ownership_for_claim(skip_locked_claim))
+
+    # Blocking FOR UPDATE must NOT deadlock: pg_blocking_pids() releases first() to commit.
+    blocking_claim = _make_claim("SELECT id FROM \"mvcc_parent\" WHERE status = 'ready' FOR UPDATE LIMIT 1")
+    _reset_mvcc_parent(status="ready", note="v1")
+    interleaved = interleave_at_sql_boundary(blocking_claim, blocking_claim, match='FROM "mvcc_parent"')
+    assert interleaved.second_blocked is True
+    assert interleaved.first is not None
+    assert interleaved.second is None
+    assert_claim_is_exclusive_across_connections(_ownership_for_claim(blocking_claim))
+
+
+def test_sql_boundary_interleaver_catches_toctou_snapshot_worker_and_accepts_fenced_and_locked_workers(
+    mvcc_tables: None,
+) -> None:
+    def take_snapshot() -> str:
+        _reset_mvcc_parent(status="ready", note="v1")
+        return "v1"
+
+    def supersede() -> None:
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE \"mvcc_parent\" SET status = 'superseded', note = 'v2' WHERE id = 1")
+
+    def toctou_worker(snapshot_note: str) -> None:
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT note FROM "mvcc_parent" WHERE id = 1')
+            row = cursor.fetchone()
+            if row is None or str(row[0]) != snapshot_note:
+                return
+            # Bug: unguarded UPDATE after check allows concurrent supersede() to be clobbered.
+            cursor.execute('UPDATE "mvcc_parent" SET status = %s WHERE id = 1', [f"rendered-{snapshot_note}"])
+
+    toctou_binding = SupersededSnapshot(
+        name="mvcc-toctou-worker",
+        observe=_read_parent,
+        take_snapshot=take_snapshot,
+        supersede=supersede,
+        run_with_snapshot=toctou_worker,
+        interleave_supersede=django_sql_interleaver(match='FROM "mvcc_parent"'),
+    )
+    # Sequential proofs pass on the TOCTOU worker; interleaved proof catches it deterministically.
+    assert_current_snapshot_writes(toctou_binding)
+    assert_superseded_snapshot_does_not_write(toctou_binding)
+    with pytest.raises(AssertionError, match="overwrote the superseded state"):
+        assert_concurrent_supersede_does_not_write(toctou_binding)
+
+    def fenced_worker(snapshot_note: str) -> None:
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT note FROM "mvcc_parent" WHERE id = 1')
+            row = cursor.fetchone()
+            if row is None or str(row[0]) != snapshot_note:
+                return
+            cursor.execute(
+                'UPDATE "mvcc_parent" SET status = %s WHERE id = 1 AND note = %s',
+                [f"rendered-{snapshot_note}", snapshot_note],
+            )
+
+    fenced_binding = toctou_binding.model_copy(
+        update={"name": "mvcc-fenced-worker", "run_with_snapshot": fenced_worker}
+    )
+    assert_concurrent_supersede_does_not_write(fenced_binding)
+
+    def row_locked_worker(snapshot_note: str) -> None:
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute('SELECT note FROM "mvcc_parent" WHERE id = 1 FOR UPDATE')
+            row = cursor.fetchone()
+            if row is None or str(row[0]) != snapshot_note:
+                return
+            cursor.execute('UPDATE "mvcc_parent" SET status = %s WHERE id = 1', [f"rendered-{snapshot_note}"])
+
+    locked_binding = toctou_binding.model_copy(
+        update={"name": "mvcc-locked-worker", "run_with_snapshot": row_locked_worker}
+    )
+    assert_concurrent_supersede_does_not_write(locked_binding)
+
+
+def test_sql_boundary_interleaver_supports_before_boundary_regex_and_positive_control(mvcc_tables: None) -> None:
+    _reset_mvcc_parent(status="ready", note="v1")
+
+    def first_update() -> str:
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE \"mvcc_parent\" SET note = 'first' WHERE id = 1")
+        return "first"
+
+    def second_read() -> tuple[str, str]:
+        return _read_parent()
+
+    # Pausing BEFORE first_update executes means second_read observes the pre-update note ('v1').
+    outcome = interleave_at_sql_boundary(
+        first_update,
+        second_read,
+        match=re.compile(r'UPDATE\s+"mvcc_parent"'),
+        when="before",
+    )
+    assert outcome.second == ("ready", "v1")
+    assert outcome.second_blocked is False
+    assert _read_parent() == ("ready", "first")
+
+    with pytest.raises(AssertionError, match="positive control failed.*never reaching match 1"):
+        interleave_at_sql_boundary(
+            _read_parent,
+            _read_parent,
+            match="NON_EXISTENT_TABLE",
+        )

@@ -564,6 +564,8 @@ _TRANSACTIONAL_PROOFS = frozenset(
         # a competing recovery tick. A test-wrapping transaction leaves the
         # setup uncommitted, and the worker's connection cannot observe it.
         "assert_in_flight_work_is_not_duplicated",
+        # Concurrent snapshot supersession interleaves two real database connections.
+        "assert_concurrent_supersede_does_not_write",
     }
 )
 

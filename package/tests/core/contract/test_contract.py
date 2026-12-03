@@ -290,16 +290,22 @@ def test_the_default_host_gives_generated_cases_no_database_marks() -> None:
 
 
 def test_cross_connection_proofs_run_transactionally(marking_host: Host) -> None:
-    """Claims A and B ask the host for real commits for their concurrency proofs, and only for those."""
+    """Claims A, B, and E ask the host for real commits for their concurrency proofs, and only for those."""
     contract = _contract(
-        profiles=dispositions(F=Claim(), A=Claim(), B=Claim()),
+        profiles=dispositions(F=Claim(), A=Claim(), B=Claim(), E=Claim()),
         sweep=annotated_never_built,
         ownership=annotated_never_built,
+        snapshot=annotated_never_built,
     )
     params = _params_by_id(contract_cases(contract))
-    for name in ("A-assert_in_flight_work_is_not_duplicated", "B-assert_claim_is_exclusive_across_connections"):
+    for name in (
+        "A-assert_in_flight_work_is_not_duplicated",
+        "B-assert_claim_is_exclusive_across_connections",
+        "E-assert_concurrent_supersede_does_not_write",
+    ):
         assert _database_mark(params[name]).kwargs == {"transaction": True}, name
     assert _database_mark(params["B-assert_claim_is_exclusive"]).kwargs == {"transaction": False}
+    assert _database_mark(params["E-assert_superseded_snapshot_does_not_write"]).kwargs == {"transaction": False}
 
 
 def test_autocommit_contract_marks_runtime_and_composition_proofs_transactionally(marking_host: Host) -> None:

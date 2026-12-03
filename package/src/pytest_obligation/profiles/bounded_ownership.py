@@ -172,6 +172,14 @@ class FencedOwnership(HarnessModel):
     #: longer than that needs a larger value here.
     race_timeout: float = 10.0
 
+    #: Optional deterministic two-operation interleaver
+    #: ``(first, second) -> (first_result, second_result)`` (for example
+    #: :func:`pytest_obligation.integrations.django.mvcc_probes.django_sql_interleaver`).
+    #: When supplied, :func:`assert_claim_is_exclusive_across_connections` drives
+    #: the two competing ``claim()`` calls through it instead of relying solely on
+    #: a thread barrier, deterministically exposing check-then-act claim races.
+    claim_interleaver: Callable[[Callable[[], Any], Callable[[], Any]], tuple[Any, Any]] | None = None
+
     def model_post_init(self, _context: Any) -> None:
         _validate_race_timeout("FencedOwnership race_timeout", self.race_timeout)
 
@@ -666,54 +674,66 @@ def assert_claim_is_exclusive_across_connections(ownership: FencedOwnership, *, 
     _validate_race_timeout("race timeout", timeout)
     ownership.make_claimable()
 
-    barrier = threading.Barrier(2)
-    claims: list[tuple[Any, UUID] | None] = []
-    errors: list[BaseException] = []
-    lock = threading.Lock()
-    connection_scope = current_host().connection_scope
-    cleanups: dict[threading.Thread, ConnectionCleanup] = {}
-
-    def racer() -> None:
+    if ownership.claim_interleaver is not None:
         try:
-            with racing(timeout), connection_scope() as cleanup:
-                if cleanup is not None:
-                    with lock:
-                        cleanups[threading.current_thread()] = cleanup
-                barrier.wait(timeout=max(0.0, deadline - time.monotonic()))
-                claimed = ownership.claim()
-                with lock:
-                    claims.append(claimed)
+            first_claim, second_claim = ownership.claim_interleaver(ownership.claim, ownership.claim)
+        except AssertionError:
+            raise
         except BaseException as error:  # noqa: BLE001 - reported, never swallowed
-            with lock:
-                errors.append(error)
+            raise AssertionError(
+                f"{ownership.name}: a deterministically interleaved claim raised instead of losing cleanly: "
+                f"{error!r}. Losing a claim race is an ordinary outcome and must return None, not error"
+            ) from error
+        claims: list[tuple[Any, UUID] | None] = [first_claim, second_claim]
+    else:
+        barrier = threading.Barrier(2)
+        claims = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+        connection_scope = current_host().connection_scope
+        cleanups: dict[threading.Thread, ConnectionCleanup] = {}
 
-    threads = [threading.Thread(target=racer, name=f"claim-racer-{i}", daemon=True) for i in range(2)]
-    deadline = time.monotonic() + timeout
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        def racer() -> None:
+            try:
+                with racing(timeout), connection_scope() as cleanup:
+                    if cleanup is not None:
+                        with lock:
+                            cleanups[threading.current_thread()] = cleanup
+                    barrier.wait(timeout=max(0.0, deadline - time.monotonic()))
+                    claimed = ownership.claim()
+                    with lock:
+                        claims.append(claimed)
+            except BaseException as error:  # noqa: BLE001 - reported, never swallowed
+                with lock:
+                    errors.append(error)
 
-    stalled = [thread for thread in threads if thread.is_alive()]
-    with lock:
-        cleanup_stalled = [cleanups[thread] for thread in stalled if thread in cleanups]
-    for cleanup in cleanup_stalled:
-        cleanup()
-    hung = [thread.name for thread in stalled]
-    assert not hung, (
-        f"{ownership.name}: {', '.join(hung)} had not returned {timeout:g}s after the race began "
-        f"({len(claims)} of 2 claims returned, {len(errors)} raised). A claim that does not return is "
-        f"blocked, not lost: on the other connection's uncommitted claim, or on a lock nothing releases. "
-        f"Two workers would deadlock or stall in production, and the racer that did return says nothing "
-        f"about exclusivity"
-    )
-    assert not errors, (
-        f"{ownership.name}: a racing claim raised instead of losing cleanly: "
-        f"{errors!r}. Losing a claim race is an ordinary outcome and must "
-        f"return None, not error. Where the host bounds lock waits, each racer's are bounded at "
-        f"{timeout / 2:g}s, half the race's {timeout:g}s: a claim that correctly holds its lock longer "
-        f"than that needs a larger FencedOwnership.race_timeout"
-    )
+        threads = [threading.Thread(target=racer, name=f"claim-racer-{i}", daemon=True) for i in range(2)]
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+        stalled = [thread for thread in threads if thread.is_alive()]
+        with lock:
+            cleanup_stalled = [cleanups[thread] for thread in stalled if thread in cleanups]
+        for cleanup in cleanup_stalled:
+            cleanup()
+        hung = [thread.name for thread in stalled]
+        assert not hung, (
+            f"{ownership.name}: {', '.join(hung)} had not returned {timeout:g}s after the race began "
+            f"({len(claims)} of 2 claims returned, {len(errors)} raised). A claim that does not return is "
+            f"blocked, not lost: on the other connection's uncommitted claim, or on a lock nothing releases. "
+            f"Two workers would deadlock or stall in production, and the racer that did return says nothing "
+            f"about exclusivity"
+        )
+        assert not errors, (
+            f"{ownership.name}: a racing claim raised instead of losing cleanly: "
+            f"{errors!r}. Losing a claim race is an ordinary outcome and must "
+            f"return None, not error. Where the host bounds lock waits, each racer's are bounded at "
+            f"{timeout / 2:g}s, half the race's {timeout:g}s: a claim that correctly holds its lock longer "
+            f"than that needs a larger FencedOwnership.race_timeout"
+        )
     winners = [claim for claim in claims if claim is not None]
     assert len(winners) == 1, (
         f"{ownership.name}: {len(winners)} of 2 concurrent claims won "
