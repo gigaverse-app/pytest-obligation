@@ -40,7 +40,7 @@ One adapter invariant and six behavioral invariants:
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from typing import Any
+from typing import Any, Never
 from uuid import UUID
 
 from pytest_obligation.binding import (
@@ -56,18 +56,31 @@ class AmbiguityFault(HarnessModel):
     """Drive the production transition with a counted fault and independently observe provider calls."""
 
     run: Callable[[Any, UUID], object]
-    inject: Callable[[], AbstractContextManager[Callable[[], int]]]
+    #: Install a dependency fault that calls fail(error) at the point it would raise.
+    inject: Callable[[Callable[[Exception], Never]], AbstractContextManager[Any]]
     provider_calls: Callable[[], int]
 
     def exercise(self, row_id: Any, token: UUID, *, expected_calls: int) -> None:
         before = self.provider_calls()
-        with self.inject() as hits:
+        at_fault: list[int] = []
+        injected: Exception | None = None
+
+        def fail(error: Exception) -> Never:
+            nonlocal injected
+            at_fault.append(self.provider_calls() - before)
+            injected = error
+            raise error
+
+        with self.inject(fail):
             try:
                 self.run(row_id, token)
-            except Exception:
-                # The transition may propagate the injected error. Its boundary must still be witnessed.
-                pass
-            assert hits() == 1, "declared ambiguity fault must fire exactly once"
+            except Exception as error:
+                if error is not injected and (injected is None or error.__cause__ is not injected):
+                    raise
+        assert len(at_fault) == 1, "declared ambiguity fault must fire exactly once"
+        assert at_fault == [expected_calls], (
+            f"expected {expected_calls} provider calls at the fault, observed {at_fault}"
+        )
         calls = self.provider_calls() - before
         assert calls == expected_calls, f"expected {expected_calls} provider calls across the fault, observed {calls}"
 
@@ -119,6 +132,8 @@ class AmbiguityAware(HarnessModel):
     #: claimed row. Proves no open attempt is left behind and the row stays
     #: retryable rather than landing in ambiguity.
     refuse_before_provider_call: AmbiguityFault | None = None
+    #: For scheduled backoff, advance the test clock to this row's retry deadline.
+    advance_to_retry: Callable[[Any], None] | None = None
 
     #: Optional: exercise a post-call validation or classification hook raising
     #: once after an attempt has started. Proves the work is not blindly
@@ -364,6 +379,10 @@ def assert_clean_refusal_before_provider_call_stays_retryable(ambiguity: Ambigui
             f"{ambiguity.name}: stalled resolution after a pre-call refusal moved the row into "
             f"{ambiguity.ambiguous_state!r} instead of keeping it retryable"
         )
+
+        if ambiguity.advance_to_retry is not None:
+            ambiguity.advance_to_retry(row_id)
+        assert row_id in ambiguity.due_work_ids(), f"{ambiguity.name}: refused work is absent from ordinary retry"
 
 
 def assert_post_call_validation_failure_leaves_ambiguity(ambiguity: AmbiguityAware) -> None:

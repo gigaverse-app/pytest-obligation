@@ -284,9 +284,9 @@ from pytest_obligation import AmbiguityFault
 
 
 @contextmanager
-def invalid_reply():
-    with patch.object(classifier, "classify", side_effect=ValueError("invalid reply")) as fault:
-        yield lambda: fault.call_count
+def invalid_reply(fail):
+    with patch.object(classifier, "classify", side_effect=lambda reply: fail(ValueError("invalid reply"))):
+        yield
 
 
 classification_failure = AmbiguityFault(
@@ -298,10 +298,11 @@ classification_failure = AmbiguityFault(
 
 Set `fail_classification_once=classification_failure` on the ambiguity binding.
 The harness starts the attempt before calling `run(row_id, token)`. It requires
-one provider call and one classification fault, then drives stalled-work
+one provider call completed by the time the classifier raises, with no later calls, then drives stalled-work
 resolution if needed. For pre-call refusal, bind the admission or policy check
 as the fault and drive the claimed row before attempt entry. The harness requires
-one refusal and zero provider calls.
+one refusal, zero provider calls, and selection of the refused identity for retry.
+If recovery schedules backoff, bind `advance_to_retry(row_id)` to advance the test clock to the deadline.
 
 ## Standalone Django database probes
 

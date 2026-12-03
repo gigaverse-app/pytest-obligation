@@ -30,11 +30,11 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from datetime import timedelta
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from pytest_obligation.fakes import AsyncTasks, TaskStatus
 from pytest_obligation.models import MutableHarnessModel
-from pytest_obligation.poison import PoisonSwitch
 from pytest_obligation.profiles.acknowledged_effects import AcknowledgedEffect
 from pytest_obligation.profiles.crash_ambiguity import AmbiguityFault
 from pytest_obligation.profiles.durable_retention import Retention
@@ -470,7 +470,8 @@ class InMemoryMachine:
     def __init__(self) -> None:
         self.rows: dict[int, AmbiguousRow] = {}
         self._ids = itertools.count(1)
-        self.poison = PoisonSwitch()
+        self.check_policy: Callable[[], None] = lambda: None
+        self.classify: Callable[[], None] = lambda: None
         self.provider_calls = 0
 
     def claim(self) -> tuple[int, UUID]:
@@ -513,25 +514,25 @@ class InMemoryMachine:
 
     def refuse_before_provider_call(self, row_id: int, _token: UUID) -> None:
         try:
-            self.poison.check("pre_call_refusal", "pre-call refusal injected")
+            self.check_policy()
         finally:
             self.rows[row_id].state = "READY"
 
     def fail_classification_once(self, _row_id: int, _token: UUID) -> None:
         self.provider_calls += 1
-        self.poison.check("post_call_classification", "unexpected provider payload")
+        self.classify()
 
     def pre_call_refusal_fault(self) -> AmbiguityFault:
         return AmbiguityFault(
             run=self.refuse_before_provider_call,
-            inject=lambda: self.poison.poisoned("pre_call_refusal"),
+            inject=lambda fail: patch.object(self, "check_policy", side_effect=lambda: fail(ValueError("policy"))),
             provider_calls=lambda: self.provider_calls,
         )
 
     def post_call_classification_fault(self) -> AmbiguityFault:
         return AmbiguityFault(
             run=self.fail_classification_once,
-            inject=lambda: self.poison.poisoned("post_call_classification"),
+            inject=lambda fail: patch.object(self, "classify", side_effect=lambda: fail(ValueError("invalid reply"))),
             provider_calls=lambda: self.provider_calls,
         )
 
