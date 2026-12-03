@@ -132,6 +132,7 @@ from pytest_obligation.profiles.bounded_ownership import (
 from pytest_obligation.profiles.crash_ambiguity import (
     AMBIGUITY_PROOFS,
     AmbiguityAware,
+    AmbiguityFault,
     assert_ambiguity_contract,
     assert_clean_refusal_before_provider_call_stays_retryable,
     assert_post_call_validation_failure_leaves_ambiguity,
@@ -272,6 +273,7 @@ __all__ = [
     # Profile C: crash ambiguity.
     "AMBIGUITY_PROOFS",
     "AmbiguityAware",
+    "AmbiguityFault",
     "assert_ambiguity_contract",
     "assert_clean_refusal_before_provider_call_stays_retryable",
     "assert_post_call_validation_failure_leaves_ambiguity",

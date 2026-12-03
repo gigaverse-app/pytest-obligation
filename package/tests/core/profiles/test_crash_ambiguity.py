@@ -268,6 +268,25 @@ def test_refusing_reapplication_by_raising_is_a_legitimate_design() -> None:
     assert_terminal_is_monotonic(_binding(_RaisesOnReapplication()))
 
 
+def _fault(transition, *, post=False, wired=True):
+    from pytest_obligation import AmbiguityFault
+    from pytest_obligation.poison import PoisonSwitch
+
+    switch = PoisonSwitch()
+    calls = []
+
+    def run(row_id, token):
+        if post:
+            calls.append(row_id)
+        if wired:
+            try:
+                switch.check("boundary", "fault injected")
+            finally:
+                transition(row_id, token)
+
+    return AmbiguityFault(run=run, inject=lambda: switch.poisoned("boundary"), provider_calls=lambda: len(calls))
+
+
 def test_clean_refusal_before_provider_call_accepts_retryable_and_rejects_stranded_ambiguity() -> None:
     from pytest_obligation.models import ObligationContractDesignError
     from pytest_obligation.profiles.crash_ambiguity import assert_clean_refusal_before_provider_call_stays_retryable
@@ -280,7 +299,7 @@ def test_clean_refusal_before_provider_call_accepts_retryable_and_rejects_strand
         machine.rows[row_id].state = "READY"
 
     assert_clean_refusal_before_provider_call_stays_retryable(
-        _binding(machine).model_copy(update={"refuse_before_provider_call": clean_refusal})
+        _binding(machine).model_copy(update={"refuse_before_provider_call": _fault(clean_refusal)})
     )
 
     def buggy_pre_inserts_attempt(row_id: int, token: UUID) -> None:
@@ -288,7 +307,7 @@ def test_clean_refusal_before_provider_call_accepts_retryable_and_rejects_strand
 
     with pytest.raises(AssertionError, match="pre-call refusal left an OPEN attempt"):
         assert_clean_refusal_before_provider_call_stays_retryable(
-            _binding(machine).model_copy(update={"refuse_before_provider_call": buggy_pre_inserts_attempt})
+            _binding(machine).model_copy(update={"refuse_before_provider_call": _fault(buggy_pre_inserts_attempt)})
         )
 
     def buggy_marks_unknown(row_id: int, _token: UUID) -> None:
@@ -296,7 +315,7 @@ def test_clean_refusal_before_provider_call_accepts_retryable_and_rejects_strand
 
     with pytest.raises(AssertionError, match="pre-call refusal landed the row in 'UNKNOWN'"):
         assert_clean_refusal_before_provider_call_stays_retryable(
-            _binding(machine).model_copy(update={"refuse_before_provider_call": buggy_marks_unknown})
+            _binding(machine).model_copy(update={"refuse_before_provider_call": _fault(buggy_marks_unknown)})
         )
 
 
@@ -312,7 +331,7 @@ def test_post_call_validation_failure_accepts_ambiguity_and_rejects_blind_retry(
         raise ValueError("unexpected provider payload")
 
     assert_post_call_validation_failure_leaves_ambiguity(
-        _binding(machine).model_copy(update={"fail_classification_once": raising_classification})
+        _binding(machine).model_copy(update={"fail_classification_once": _fault(raising_classification, post=True)})
     )
 
     def buggy_retries_on_classification_error(row_id: int, _token: UUID) -> None:
@@ -320,5 +339,25 @@ def test_post_call_validation_failure_accepts_ambiguity_and_rejects_blind_retry(
 
     with pytest.raises(AssertionError, match="returned the row to ordinary due work"):
         assert_post_call_validation_failure_leaves_ambiguity(
-            _binding(machine).model_copy(update={"fail_classification_once": buggy_retries_on_classification_error})
+            _binding(machine).model_copy(
+                update={"fail_classification_once": _fault(buggy_retries_on_classification_error, post=True)}
+            )
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "proof", "post"),
+    [
+        ("refuse_before_provider_call", assert_dead_claim_without_attempt_is_retryable, False),
+        ("fail_classification_once", assert_dead_claim_with_open_attempt_is_ambiguous, True),
+    ],
+)
+def test_generated_profile_c_proofs_reject_unwired_faults(field, proof, post):
+    from pytest_obligation.contract import _binding_proofs
+
+    assert proof in _binding_proofs("ambiguity")
+    example = _binding(_InMemoryMachine()).model_copy(
+        update={field: _fault(lambda row, token: None, post=post, wired=False)}
+    )
+    with pytest.raises(AssertionError, match="must fire exactly once"):
+        proof(example)

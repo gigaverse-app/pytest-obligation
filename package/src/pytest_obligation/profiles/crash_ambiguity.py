@@ -39,6 +39,7 @@ One adapter invariant and six behavioral invariants:
 """
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from typing import Any
 from uuid import UUID
 
@@ -49,6 +50,26 @@ from pytest_obligation.binding import (
     assert_test_binding_forwards,
 )
 from pytest_obligation.models import HarnessModel, ObligationContractDesignError
+
+
+class AmbiguityFault(HarnessModel):
+    """Drive the production transition with a counted fault and independently observe provider calls."""
+
+    run: Callable[[Any, UUID], object]
+    inject: Callable[[], AbstractContextManager[Callable[[], int]]]
+    provider_calls: Callable[[], int]
+
+    def exercise(self, row_id: Any, token: UUID, *, expected_calls: int) -> None:
+        before = self.provider_calls()
+        with self.inject() as hits:
+            try:
+                self.run(row_id, token)
+            except Exception:
+                # The transition may propagate the injected error. Its boundary must still be witnessed.
+                pass
+            assert hits() == 1, "declared ambiguity fault must fire exactly once"
+        calls = self.provider_calls() - before
+        assert calls == expected_calls, f"expected {expected_calls} provider calls across the fault, observed {calls}"
 
 
 class AmbiguityAware(HarnessModel):
@@ -97,12 +118,12 @@ class AmbiguityAware(HarnessModel):
     #: Optional: exercise a clean pre-call refusal (0 provider calls) for a
     #: claimed row. Proves no open attempt is left behind and the row stays
     #: retryable rather than landing in ambiguity.
-    refuse_before_provider_call: Callable[[Any, UUID], Any] | None = None
+    refuse_before_provider_call: AmbiguityFault | None = None
 
     #: Optional: exercise a post-call validation or classification hook raising
     #: once after an attempt has started. Proves the work is not blindly
     #: retried and remains/lands in ambiguity.
-    fail_classification_once: Callable[[Any, UUID], Any] | None = None
+    fail_classification_once: AmbiguityFault | None = None
 
 
 def assert_ambiguity_transitions_are_production_bound(ambiguity: AmbiguityAware) -> None:
@@ -123,13 +144,17 @@ def assert_ambiguity_transitions_are_production_bound(ambiguity: AmbiguityAware)
     ]
     if ambiguity.refuse_before_provider_call is not None:
         checks.append(
-            ("refuse_before_provider_call", ambiguity.refuse_before_provider_call, "the production pre-call refusal")
+            (
+                "refuse_before_provider_call",
+                ambiguity.refuse_before_provider_call.run,
+                "the production pre-call refusal",
+            )
         )
     if ambiguity.fail_classification_once is not None:
         checks.append(
             (
                 "fail_classification_once",
-                ambiguity.fail_classification_once,
+                ambiguity.fail_classification_once.run,
                 "the production post-call classification path",
             )
         )
@@ -172,13 +197,14 @@ def assert_ambiguity_bindings_are_production_bound(ambiguity: AmbiguityAware) ->
     transition is fenced by — must still be production's. ``open_attempt`` and
     ``state_of`` are observers and stay unchecked.
     """
-    fields = ["claim", "start_attempt", "resolve_stalled", "apply_late_evidence"]
-    if ambiguity.refuse_before_provider_call is not None:
-        fields.append("refuse_before_provider_call")
-    if ambiguity.fail_classification_once is not None:
-        fields.append("fail_classification_once")
-    for field_name in fields:
-        binding = getattr(ambiguity, field_name)
+    fields = {
+        name: getattr(ambiguity, name) for name in ("claim", "start_attempt", "resolve_stalled", "apply_late_evidence")
+    }
+    for name in ("refuse_before_provider_call", "fail_classification_once"):
+        fault = getattr(ambiguity, name)
+        if fault is not None:
+            fields[name] = fault.run
+    for field_name, binding in fields.items():
         assert_test_binding_delegates_to_production(
             adopter=ambiguity.name,
             field=field_name,
@@ -221,6 +247,8 @@ def assert_dead_claim_with_open_attempt_is_ambiguous(
     assert ambiguity.state_of(row_id) == ambiguity.ambiguous_state, (
         f"{ambiguity.name}: the row did not land in {ambiguity.ambiguous_state!r} after an ambiguous disposition"
     )
+    if ambiguity.fail_classification_once is not None:
+        assert_post_call_validation_failure_leaves_ambiguity(ambiguity)
 
 
 def assert_dead_claim_without_attempt_is_retryable(
@@ -244,6 +272,8 @@ def assert_dead_claim_without_attempt_is_retryable(
         f"The provider was never called, so this work is safe to retry and "
         f"treating it as ambiguous strands it behind manual reconciliation"
     )
+    if ambiguity.refuse_before_provider_call is not None:
+        assert_clean_refusal_before_provider_call_stays_retryable(ambiguity)
 
 
 def assert_ambiguity_is_not_resolved_by_blind_retry(
@@ -314,10 +344,7 @@ def assert_clean_refusal_before_provider_call_stays_retryable(ambiguity: Ambigui
             f"{ambiguity.name}: declare refuse_before_provider_call on AmbiguityAware to run this proof"
         )
     row_id, token = ambiguity.claim()
-    try:
-        ambiguity.refuse_before_provider_call(row_id, token)
-    except Exception:
-        pass  # raising a refusal exception is legitimate if durable state stays clean
+    ambiguity.refuse_before_provider_call.exercise(row_id, token, expected_calls=0)
     assert ambiguity.open_attempt(row_id) is None, (
         f"{ambiguity.name}: a pre-call refusal left an OPEN attempt on the row even though no provider call "
         f"was made; recovery would misclassify it as ambiguous"
@@ -356,10 +383,7 @@ def assert_post_call_validation_failure_leaves_ambiguity(ambiguity: AmbiguityAwa
     assert ambiguity.open_attempt(row_id) is not None, (
         f"{ambiguity.name}: positive control failed: no open attempt visible before fail_classification_once"
     )
-    try:
-        ambiguity.fail_classification_once(row_id, token)
-    except Exception:
-        pass  # propagating the validation/classification failure is legitimate
+    ambiguity.fail_classification_once.exercise(row_id, token, expected_calls=1)
     assert row_id not in ambiguity.due_work_ids(), (
         f"{ambiguity.name}: a post-call classification failure returned the row to ordinary due work; "
         f"retrying an already-started attempt would duplicate a possibly-applied effect"
@@ -395,7 +419,3 @@ def assert_ambiguity_contract(ambiguity: AmbiguityAware) -> None:
     assert_ambiguity_bindings_are_production_bound(ambiguity)
     for proof in AMBIGUITY_PROOFS:
         proof(ambiguity)
-    if ambiguity.refuse_before_provider_call is not None:
-        assert_clean_refusal_before_provider_call_stays_retryable(ambiguity)
-    if ambiguity.fail_classification_once is not None:
-        assert_post_call_validation_failure_leaves_ambiguity(ambiguity)
