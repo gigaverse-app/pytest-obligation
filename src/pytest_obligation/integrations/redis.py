@@ -65,25 +65,29 @@ class _Writes:
         self._flags: dict[str, frozenset[str]] | None = None
 
     def __call__(self, args: tuple[Any, ...]) -> bool:
+        name = _command_name(args)
+        if name in SCRIPT_COMMANDS:
+            return True
+        pool = self._client.connection_pool
         flags = self._flags
         if flags is None:
-            pool = self._client.connection_pool
             try:
-                cached = _COMMAND_FLAGS_BY_POOL.get(pool)
+                flags = _COMMAND_FLAGS_BY_POOL.get(pool)
             except TypeError:
-                cached = None
-            if cached is None:
-                cached = {
-                    name.upper(): frozenset(info.get("flags", ()))
-                    for name, info in self._execute_command(self._client, "COMMAND").items()
-                }
-                try:
-                    _COMMAND_FLAGS_BY_POOL[pool] = cached
-                except TypeError:
-                    pass
-            self._flags = flags = cached
-        name = _command_name(args)
-        return name in SCRIPT_COMMANDS or "write" in flags.get(name, frozenset())
+                pass
+        if flags is None or name not in flags:
+            # A live pool may reconnect to a different server, or gain module commands.
+            flags = {
+                command.upper(): frozenset(info.get("flags", ()))
+                for command, info in self._execute_command(self._client, "COMMAND").items()
+            }
+            try:
+                _COMMAND_FLAGS_BY_POOL[pool] = flags
+            except TypeError:
+                pass
+        self._flags = flags
+        # An acknowledged but unclassified command may have written.
+        return name not in flags or "write" in flags[name]
 
 
 @contextmanager

@@ -102,3 +102,29 @@ def test_key_write_observation_sees_same_value_writes_and_pipelines() -> None:
             pipeline.get("target")
             pipeline.execute()
         assert counter.commits == 3
+
+
+def test_new_watcher_recognizes_writes_added_to_a_warm_pool(monkeypatch):
+    # The first catalog models a server without SET. All SET and GET calls below
+    # reach Redis, including the write for which the killer loses its worker.
+    client = Redis(connection_pool=ConnectionPool(**CONNECTION.connection_pool.connection_kwargs))
+    execute = Redis.execute_command
+    catalogs = []
+
+    def command(self, *args, **kwargs):
+        reply = execute(self, *args, **kwargs)
+        if args == ("COMMAND",):
+            assert isinstance(reply, dict)
+            if not catalogs:
+                reply.pop("set")
+            catalogs.append(True)
+        return reply
+
+    monkeypatch.setattr(Redis, "execute_command", command)
+    with redis_worker_killer(client)(None) as observer:
+        client.get("new-command")
+    assert observer.commits == 0
+    with pytest.raises(WorkerDied), redis_worker_killer(client)(1):
+        client.set("new-command", "persisted")
+    assert client.get("new-command") == b"persisted"
+    assert len(catalogs) == 2

@@ -69,3 +69,30 @@ def test_a_mixed_binding_is_refused_in_words(arguments: dict[str, object], refus
 def test_the_contracts_own_design_checks_cover_several_histories(arguments: dict[str, object], refusal: str) -> None:
     with pytest.raises(ObligationContractDesignError, match=refusal):
         worker_contract(name="refused", **arguments)  # type: ignore[arg-type]
+
+
+def test_worker_preserves_none_observed_before_in_run_recovery(monkeypatch):
+    from contextlib import contextmanager
+
+    from pytest_obligation.integrations import celery_worker
+
+    @contextmanager
+    def marked_worker(app, *, marker, **kwargs):
+        marker.touch()
+        yield
+
+    observations = iter([None, "settled"])
+    monkeypatch.setattr(celery_worker, "running_worker", marked_worker)
+    history = worker_history(
+        name="nullable receipt",
+        app="test:app",
+        task="send",
+        send=lambda: "job",
+        observe=lambda _: next(observations),
+        settled=lambda _: True,
+        initial=None,
+        expected="settled",
+        quiet=0,
+    )
+    assert history.run("task_prerun") == ("job", 1, None)
+    assert history.observe("job") == "settled"
