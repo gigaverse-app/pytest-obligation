@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.27.0](https://github.com/gigaverse-app/pytest-obligation/compare/v0.26.1...v0.27.0) (2026-12-03)
+
+
+### Features
+
+* **histories:** check durable observations at process faults ([#241](https://github.com/gigaverse-app/pytest-obligation/issues/241)) ([c9aa19d](https://github.com/gigaverse-app/pytest-obligation/commit/c9aa19d67dd2e47f3e6536fa64ccb00390d65a67))
+
+
+### Bug fixes
+
+* **reporting:** explain inventory failures and resolve static names ([#233](https://github.com/gigaverse-app/pytest-obligation/issues/233)) ([7678e2f](https://github.com/gigaverse-app/pytest-obligation/commit/7678e2fde9dd0a27bb12fce9bb204f8bbb98515f))
+
 ## [0.26.1](https://github.com/gigaverse-app/pytest-obligation/compare/v0.26.0...v0.26.1) (2026-11-09)
 
 
