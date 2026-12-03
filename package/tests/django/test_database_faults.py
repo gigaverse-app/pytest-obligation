@@ -82,8 +82,7 @@ class _RouteReadsToReplica:
         return "replica"
 
 
-def test_forbid_replica_reads_blocks_replica_routing_and_allows_primary(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(connections.databases, "replica", dict(connection.settings_dict))
+def test_forbid_replica_reads_blocks_replica_routing_and_allows_primary() -> None:
     with ref.lifecycle_attempt_table():
         attempt = ref.LifecycleAttempt.objects.create(status=ref.Status.RUNNING)
         with override_settings(DATABASE_ROUTERS=[f"{__name__}._RouteReadsToReplica"]):
@@ -101,15 +100,16 @@ def test_forbid_replica_reads_refuses_empty_replica_set() -> None:
             pass
 
 
+@pytest.mark.django_db(transaction=True, databases=["default", "replica"])
 def test_replica_cursor_opened_by_worker_is_guarded() -> None:
     def read():
         try:
-            with connection.cursor() as cursor:
+            with connections["replica"].cursor() as cursor:
                 cursor.execute("SELECT 1")
         finally:
             connections.close_all()
 
-    with ThreadPoolExecutor(1) as pool, forbid_replica_reads(["default"]):
+    with ThreadPoolExecutor(1) as pool, forbid_replica_reads():
         with pytest.raises(AssertionError, match="executed a query on replica alias"):
             pool.submit(read).result()
 

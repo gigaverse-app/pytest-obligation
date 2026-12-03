@@ -15,4 +15,5 @@ DATABASES = {
         "PORT": os.environ.get("PGPORT", "5432"),
     }
 }
+DATABASES["replica"] = {**DATABASES["default"], "TEST": {"MIRROR": "default"}}
 CELERY_BEAT_SCHEDULE: dict[str, dict[str, object]] = {}
