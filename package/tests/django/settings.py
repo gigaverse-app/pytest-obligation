@@ -5,7 +5,7 @@ import os
 SECRET_KEY = "due-work-harness-tests"
 USE_TZ = True
 INSTALLED_APPS = ["django.contrib.contenttypes"]
-DATABASES = {
+DATABASES: dict[str, dict[str, object]] = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": os.environ.get("PGDATABASE", "pytest_obligation"),

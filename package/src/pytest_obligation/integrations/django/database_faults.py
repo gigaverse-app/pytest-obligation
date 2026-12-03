@@ -123,19 +123,22 @@ def _check_replica(alias: str, action: str) -> None:
 
 def _install_replica_hooks(stack: ExitStack) -> None:
     route = router.db_for_read
-    execute = CursorWrapper._execute_with_wrappers
 
     def guarded_route(model: Any, **hints: Any) -> str:
         alias = route(model, **hints)
         _check_replica(alias, f"routed {model.__name__} to")
         return alias
 
-    def guarded_execute(cursor: CursorWrapper, *args: Any, **kwargs: Any) -> Any:
-        _check_replica(cursor.db.alias, "executed a query on")
-        return execute(cursor, *args, **kwargs)
+    def guarded(method: Callable[..., Any]) -> Callable[..., Any]:
+        def check(cursor: CursorWrapper, *args: Any, **kwargs: Any) -> Any:
+            _check_replica(cursor.db.alias, "executed a query on")
+            return method(cursor, *args, **kwargs)
+
+        return check
 
     stack.enter_context(patch.object(router, "db_for_read", guarded_route))
-    stack.enter_context(patch.object(CursorWrapper, "_execute_with_wrappers", guarded_execute))
+    for name in ("execute", "executemany", "callproc"):
+        stack.enter_context(patch.object(CursorWrapper, name, guarded(getattr(CursorWrapper, name))))
 
 
 @contextmanager
