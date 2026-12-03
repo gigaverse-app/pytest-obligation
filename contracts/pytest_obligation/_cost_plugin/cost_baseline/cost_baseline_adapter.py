@@ -1,6 +1,5 @@
 """pytest-quint-connect driver: apply Quint events at the production pytest cost-hook boundary, without pruning policy here."""
 
-import hashlib
 import os
 from pathlib import Path
 from typing import Any
@@ -8,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
+from contracts.historical_source import load_snapshot
 from pytest_obligation import _cost_plugin
 from pytest_obligation.costs import COST_BASELINE, COST_UPDATE_ENVIRONMENT, load_cost_baseline
 
@@ -29,10 +29,7 @@ class Adapter:
             # The exact pre-fix sessionfinish, run in the real module's namespace. The hash keeps
             # this frozen evidence from being edited until it agrees with the model.
             shipped = Path(__file__).with_name("history") / "sessionfinish-389c5bb.py.txt"
-            text = shipped.read_bytes()
-            assert hashlib.sha256(text).hexdigest() == SHIPPED_389C5BB_SHA256, f"{shipped} was edited"
-            namespace = dict(vars(_cost_plugin))
-            exec(compile(text, str(shipped), "exec"), namespace)
+            namespace = load_snapshot(shipped, SHIPPED_389C5BB_SHA256, vars(_cost_plugin))
             self.patches.append(
                 patch.object(_cost_plugin.CostCompleteness, "pytest_sessionfinish", namespace["pytest_sessionfinish"])
             )

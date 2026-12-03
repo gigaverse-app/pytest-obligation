@@ -1,0 +1,57 @@
+_ROLLBACK_TO_SAVEPOINT = re.compile(r"ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b", re.IGNORECASE)
+class LockOrderRecorder(MutableHarnessModel):
+    """Observe first acquisitions between statements in the same server transaction."""
+
+    label: str
+    using: str = DEFAULT_DB_ALIAS
+    sequences: list[LockSequence] = []
+    _tables: list[str] = PrivateAttr(default_factory=list)
+    _waited: set[str] = PrivateAttr(default_factory=set)
+    _groups: list[frozenset[str]] = PrivateAttr(default_factory=list)
+    _thread: int = PrivateAttr(default_factory=threading.get_ident)
+
+    def finish(self) -> None:
+        if len(self._tables) > 1:
+            self.sequences.append(
+                LockSequence(
+                    label=self.label,
+                    tables=tuple(self._tables),
+                    without_waiting=frozenset(self._tables) - self._waited,
+                    unordered_groups=tuple(self._groups),
+                )
+            )
+        self._tables.clear()
+        self._waited.clear()
+        self._groups.clear()
+
+    def __call__(
+        self,
+        execute: Callable[[str, Any, bool, dict[str, Any]], Any],
+        sql: str,
+        params: Any,
+        many: bool,
+        context: dict[str, Any],
+    ) -> Any:
+        if threading.get_ident() != self._thread:
+            return execute(sql, params, many, context)
+        database = connections[self.using]
+        keyword = leading_keyword(sql)
+        ends = keyword in ("COMMIT", "ROLLBACK", "END", "ABORT") and not _ROLLBACK_TO_SAVEPOINT.match(
+            statement_text(sql)
+        )
+        if ends:
+            try:
+                return execute(sql, params, many, context)
+            finally:
+                self.finish()
+        result = execute(sql, params, many, context)
+        locks = row_locks(sql)
+        if locks:
+            new_tables = _distinct(lock.table for lock in locks if lock.table not in self._tables)
+            self._tables.extend(new_tables)
+            self._waited.update(lock.table for lock in locks if lock.waits)
+            if len(new_tables) > 1:
+                self._groups.append(frozenset(new_tables))
+            if database.get_autocommit() and not _postgres_in_transaction(database):
+                self.finish()
+        return result
