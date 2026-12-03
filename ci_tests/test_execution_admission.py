@@ -16,6 +16,7 @@ RUNTIME = (
     "run_ci_tests.py",
     "smoke_distribution.py",
     "check_wheel.py",
+    "check_publisher_container.py",
     "check_core_is_framework_free.py",
     "scripts/tutorial.py",
     "ci-esta-pytest",
