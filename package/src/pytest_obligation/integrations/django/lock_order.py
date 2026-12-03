@@ -36,8 +36,8 @@ What it sees, and what it does not:
   Two tables are the smallest ordering.
 * Only the tables of the locking statement's own query level: a subquery's rows
   are read, not locked, unless the subquery has its own ``FOR UPDATE``, whose
-  locks come first. A data-modifying common table expression locks its own
-  target, before the statement it feeds. A derived table (``FROM (SELECT ...)``)
+  locks are also included. Tables first locked by the same statement form an
+  unordered group. PostgreSQL may execute independent CTEs in either order. A derived table (``FROM (SELECT ...)``)
   is not classified. String literals (``E''`` escapes too), dollar quotes and
   comments are skipped.
 * A lock taken with ``SKIP LOCKED`` or ``NOWAIT`` never waits, so no edge leads
@@ -64,10 +64,9 @@ from contextlib import contextmanager
 from graphlib import CycleError, TopologicalSorter
 from itertools import pairwise
 from typing import Any
-from unittest.mock import patch
 
 import pytest
-from django.db import DEFAULT_DB_ALIAS, connections, transaction
+from django.db import DEFAULT_DB_ALIAS, connections
 from pydantic import PrivateAttr
 
 from pytest_obligation.integrations._internal.postgres_sql import blank_literals_and_comments
@@ -115,7 +114,7 @@ def locked_tables(sql: str) -> tuple[str, ...]:
 
 def row_locks(sql: str) -> tuple[RowLock, ...]:
     """
-    Each row lock the statement takes, in order, with whether it waits.
+    Each classified row lock in SQL text order, with whether it waits.
 
     ``SKIP LOCKED`` and ``NOWAIT`` never wait for a lock another transaction
     holds, so a transaction taking one cannot be the one a deadlock leaves waiting.
@@ -218,6 +217,8 @@ class LockSequence(HarnessModel):
     #: Tables every lock of which, in this transaction, was taken without waiting (``SKIP LOCKED``,
     #: ``NOWAIT``): the transaction never waits for them, so no edge leads into them.
     without_waiting: frozenset[str] = frozenset()
+    #: Members first seen in one statement have no observed acquisition order within that group.
+    unordered_groups: tuple[frozenset[str], ...] = ()
 
 
 #: Sequences recorded by the ``lock_order`` fixture in this process, so a later
@@ -233,44 +234,30 @@ def _postgres_in_transaction(database: Any) -> bool:
     return isinstance(status, int) and status != 0
 
 
-def _append_locks(target: list[str], waited: set[str], locks: tuple[RowLock, ...]) -> None:
-    for lock in locks:
-        if lock.table not in target:
-            target.append(lock.table)
-        if lock.waits:
-            waited.add(lock.table)
-
-
 class LockOrderRecorder(MutableHarnessModel):
-    """The sequences recorded so far; also the execute wrapper that records them."""
+    """Observe first acquisitions between statements in the same server transaction."""
 
     label: str
     using: str = DEFAULT_DB_ALIAS
     sequences: list[LockSequence] = []
-    _current: list[str] | None = PrivateAttr(default=None)
+    _tables: list[str] = PrivateAttr(default_factory=list)
     _waited: set[str] = PrivateAttr(default_factory=set)
-    _raw_current: list[str] | None = PrivateAttr(default=None)
-    _raw_waited: set[str] = PrivateAttr(default_factory=set)
-    _depth: int = PrivateAttr(default=0)
+    _groups: list[frozenset[str]] = PrivateAttr(default_factory=list)
     _thread: int = PrivateAttr(default_factory=threading.get_ident)
 
-    def _record_sequence(self, tables: list[str], waited: set[str]) -> None:
-        if len(tables) > 1:
+    def finish(self) -> None:
+        if len(self._tables) > 1:
             self.sequences.append(
                 LockSequence(
                     label=self.label,
-                    tables=tuple(tables),
-                    without_waiting=frozenset(tables) - waited,
+                    tables=tuple(self._tables),
+                    without_waiting=frozenset(self._tables) - self._waited,
+                    unordered_groups=tuple(self._groups),
                 )
             )
-
-    def _in_raw_transaction(self, database: Any) -> bool:
-        return (
-            self._raw_current is not None
-            or database.in_atomic_block
-            or not database.get_autocommit()
-            or _postgres_in_transaction(database)
-        )
+        self._tables.clear()
+        self._waited.clear()
+        self._groups.clear()
 
     def __call__(
         self,
@@ -283,140 +270,58 @@ class LockOrderRecorder(MutableHarnessModel):
         if threading.get_ident() != self._thread:
             return execute(sql, params, many, context)
         database = connections[self.using]
-        if self._depth > 0:
-            locks = row_locks(sql)
-            if locks:
-                if self._raw_current is not None:
-                    _append_locks(self._raw_current, self._raw_waited, locks)
-                else:
-                    if self._current is None:
-                        self._current = []
-                    _append_locks(self._current, self._waited, locks)
-            return execute(sql, params, many, context)
-
         keyword = leading_keyword(sql)
-        if keyword in ("BEGIN", "START"):
-            result = execute(sql, params, many, context)
-            if self._raw_current is None:
-                self._raw_current, self._raw_waited = [], set()
-            return result
-        if keyword in ("COMMIT", "ROLLBACK", "END", "ABORT") and not _ROLLBACK_TO_SAVEPOINT.match(statement_text(sql)):
-            try:
-                return execute(sql, params, many, context)
-            finally:
-                self.flush_raw()
-
-        locks = row_locks(sql)
-        if not locks:
-            return execute(sql, params, many, context)
-        if self._in_raw_transaction(database):
-            if self._raw_current is None:
-                self._raw_current, self._raw_waited = [], set()
-            _append_locks(self._raw_current, self._raw_waited, locks)
-            return execute(sql, params, many, context)
-
-        # Single autocommit statement: PostgreSQL holds all of its row locks for the statement's duration.
+        ends = keyword in ("COMMIT", "ROLLBACK", "END", "ABORT") and not _ROLLBACK_TO_SAVEPOINT.match(
+            statement_text(sql)
+        )
         result = execute(sql, params, many, context)
-        tables: list[str] = []
-        waited: set[str] = set()
-        _append_locks(tables, waited, locks)
-        self._record_sequence(tables, waited)
+        if ends:
+            self.finish()
+            return result
+        locks = row_locks(sql)
+        if locks:
+            new_tables = _distinct(lock.table for lock in locks if lock.table not in self._tables)
+            self._tables.extend(new_tables)
+            self._waited.update(lock.table for lock in locks if lock.waits)
+            if len(new_tables) > 1:
+                self._groups.append(frozenset(new_tables))
+            if database.get_autocommit() and not _postgres_in_transaction(database):
+                self.finish()
         return result
-
-    def enter(self) -> None:
-        if threading.get_ident() != self._thread:
-            return
-        if self._depth == 0:
-            self._current, self._waited = None, set()
-        self._depth += 1
-
-    def exit(self) -> None:
-        if threading.get_ident() != self._thread:
-            return
-        self._depth -= 1
-        if self._depth == 0 and self._current is not None:
-            self._record_sequence(self._current, self._waited)
-            self._current = None
-
-    def flush_raw(self) -> None:
-        if threading.get_ident() != self._thread:
-            return
-        if self._raw_current is not None:
-            self._record_sequence(self._raw_current, self._raw_waited)
-            self._raw_current = None
-            self._raw_waited = set()
 
 
 @contextmanager
 def record_lock_order(label: str, using: str = DEFAULT_DB_ALIAS) -> Iterator[LockOrderRecorder]:
-    """
-    Observe transactions and multi-table autocommit statements on one database alias; production code is unchanged.
+    """Record successful statements until the owning connection commits or rolls back.
 
-    ``transaction.Atomic`` is patched for the duration so nesting is known, and
-    only entries and exits on the calling thread count: another thread's
-    ``atomic()`` block neither starts nor ends a sequence here. Explicit
-    non-``atomic()`` transactions (``set_autocommit(False)`` or raw ``BEGIN``)
-    and single autocommit statements that lock more than one table (such as a
-    multi-table ``WITH`` CTE or locking ``JOIN``) are recorded too.
+    A Django atomic block inside a manual transaction only releases a savepoint.
+    Observing the connection's boundaries keeps its locks with that outer transaction.
     """
     recorder = LockOrderRecorder(label=label, using=using)
     target = connections[using]
-    original_enter = transaction.Atomic.__enter__
-    original_exit = transaction.Atomic.__exit__
-    original_commit = target.commit
-    original_rollback = target.rollback
     original_set_autocommit = target.set_autocommit
 
-    def watched(atomic: transaction.Atomic) -> bool:
-        return (atomic.using or DEFAULT_DB_ALIAS) == using
+    def boundary(method: Callable[[], None]) -> Callable[[], None]:
+        def finish() -> None:
+            method()
+            recorder.finish()
 
-    def enter(self: transaction.Atomic) -> None:
-        # Counted only once open: a block whose __enter__ raises never reaches __exit__.
-        result = original_enter(self)
-        if watched(self):
-            recorder.enter()
-        return result
-
-    def exit(self: transaction.Atomic, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        try:
-            return original_exit(self, exc_type, exc_value, traceback)
-        finally:
-            if watched(self):
-                recorder.exit()
-
-    def commit() -> Any:
-        try:
-            return original_commit()
-        finally:
-            if recorder._depth == 0:
-                recorder.flush_raw()
-
-    def rollback() -> Any:
-        try:
-            return original_rollback()
-        finally:
-            if recorder._depth == 0:
-                recorder.flush_raw()
+        return finish
 
     def set_autocommit(autocommit: bool, force_begin_transaction_with_broken_autocommit: bool = False) -> Any:
         result = original_set_autocommit(autocommit, force_begin_transaction_with_broken_autocommit)
-        if autocommit and recorder._depth == 0:
-            recorder.flush_raw()
+        if autocommit:
+            recorder.finish()
         return result
 
-    with (
-        patch.object(transaction.Atomic, "__enter__", enter),
-        patch.object(transaction.Atomic, "__exit__", exit),
-        pytest.MonkeyPatch.context() as mp,
-        target.execute_wrapper(recorder),
-    ):
-        mp.setitem(vars(target), "commit", commit)
-        mp.setitem(vars(target), "rollback", rollback)
+    with pytest.MonkeyPatch.context() as mp, target.execute_wrapper(recorder):
+        mp.setitem(vars(target), "commit", boundary(target.commit))
+        mp.setitem(vars(target), "rollback", boundary(target.rollback))
         mp.setitem(vars(target), "set_autocommit", set_autocommit)
         try:
             yield recorder
         finally:
-            recorder.flush_raw()
+            recorder.finish()
 
 
 def assert_consistent_lock_order(sequences: Iterable[LockSequence]) -> None:
@@ -429,6 +334,8 @@ def assert_consistent_lock_order(sequences: Iterable[LockSequence]) -> None:
             for second in sequence.tables[index + 1 :]:
                 if second in sequence.without_waiting:
                     continue  # never waited for, so this transaction cannot be stuck waiting on it
+                if any(first in group and second in group for group in sequence.unordered_groups):
+                    continue
                 witness.setdefault((first, second), sequence)
                 graph.add(second, first)
     try:

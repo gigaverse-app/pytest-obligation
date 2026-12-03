@@ -402,7 +402,7 @@ def test_bare_identifiers_leaves_only_names_a_word_pattern_can_read(expression: 
     assert bare_identifiers(expression).startswith(bare)
 
 
-def test_autocommit_multi_table_cte_is_recorded_and_catches_deadlock_cycles(two_tables: None) -> None:
+def test_multi_table_cte_records_its_tables_without_inferring_executor_order(two_tables: None) -> None:
     with record_lock_order("autocommit cte a->b") as forward, connection.cursor() as cursor:
         cursor.execute(
             'WITH locked_a AS (SELECT id FROM "lock_order_a" WHERE id = 1 FOR UPDATE), '
@@ -417,11 +417,8 @@ def test_autocommit_multi_table_cte_is_recorded_and_catches_deadlock_cycles(two_
         )
     assert [item.tables for item in forward.sequences] == [("lock_order_a", "lock_order_b")]
     assert [item.tables for item in reverse.sequences] == [("lock_order_b", "lock_order_a")]
-    assert_consistent_lock_order(forward.sequences)
-    with pytest.raises(
-        AssertionError, match=r"(?s)(autocommit cte a->b.*autocommit cte b->a|autocommit cte b->a.*autocommit cte a->b)"
-    ):
-        assert_consistent_lock_order([*forward.sequences, *reverse.sequences])
+    assert forward.sequences[0].unordered_groups == (frozenset({"lock_order_a", "lock_order_b"}),)
+    assert_consistent_lock_order([*forward.sequences, *reverse.sequences])
 
 
 def test_autocommit_join_respects_skip_locked(two_tables: None) -> None:
@@ -489,3 +486,24 @@ def test_raw_begin_commit_transactions_are_recorded_across_savepoints(two_tables
     ]
     with pytest.raises(AssertionError, match="deadlock"):
         assert_consistent_lock_order(recorder.sequences)
+
+
+def test_atomic_savepoint_in_manual_transaction_preserves_predecessors(two_tables: None) -> None:
+    with record_lock_order("manual") as recorder:
+        transaction.set_autocommit(False)
+        try:
+            with transaction.atomic():
+                _lock("lock_order_a")
+            _lock("lock_order_b")
+            transaction.commit()
+        finally:
+            transaction.set_autocommit(True)
+    assert [item.tables for item in recorder.sequences] == [("lock_order_a", "lock_order_b")]
+
+
+def test_independent_ctes_cannot_establish_an_order_between_their_targets(two_tables: None) -> None:
+    with record_lock_order("siblings") as recorder, connection.cursor() as cursor:
+        cursor.execute('WITH a AS (UPDATE "lock_order_a" SET id=1), b AS (UPDATE "lock_order_b" SET id=1) SELECT 1')
+    assert_consistent_lock_order(
+        [*recorder.sequences, LockSequence(label="other", tables=("lock_order_b", "lock_order_a"))]
+    )
