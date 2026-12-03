@@ -388,7 +388,9 @@ def record_lock_order(
     """
     if mode == "pg_locks":
         require_postgresql(using, "pg_locks lock-order recording", "it queries PostgreSQL pg_locks")
-    recorder = LockOrderRecorder(label=label, using=using, mode=mode)
+        recorder = LockOrderRecorder(label=label, using=using, mode=mode)
+    else:
+        recorder = LockOrderRecorder(label=label, using=using)
     target = connections[using]
     original_set_autocommit = target.set_autocommit
 
