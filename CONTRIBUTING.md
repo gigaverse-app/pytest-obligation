@@ -107,7 +107,7 @@ framework/conformance lanes before any runner starts. The lanes are the names th
 jobs' conditions read (`fromJSON(needs.select-tests.outputs.lanes).<lane>`), and a
 change selects a lane through what its jobs run: the tests that import it
 ([pytest-selective](https://github.com/gigaverse-app/pytest-selective)'s graph), the
-files tests declare they read, the Node tests' module graph, the files the wheel
+files tests declare they read, the publisher tests' declared CommonJS inputs, the files the wheel
 contains, and the scripts and local actions the job executes. A MongoDB-only test
 change runs MongoDB; the pytest plugin, which pytest loads into every session through
 its entry point, and anything it imports run every test lane; locks, project and

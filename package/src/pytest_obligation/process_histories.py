@@ -27,6 +27,7 @@ guesses where a program can die.
         observe=order_status_and_notifications,  # handle -> observation
         recover=restart_the_application,         # handle -> None; production's own startup
         death_points=("after_order", "before_send", "after_send"),
+        expected_at_fault={"before_send": ("pending", 0)},
     )
 
 A child that exits with status 0 is taken to have run normally; any other
@@ -66,7 +67,8 @@ from pytest_obligation.crash_histories import (
     assert_normal_operation_repeats,
     assert_runs_match_table,
 )
-from pytest_obligation.outcomes import ExpectedOutcome
+from pytest_obligation.models import ObligationContractDesignError
+from pytest_obligation.outcomes import ExpectedOutcome, assert_expected_outcome
 
 #: The child's environment: the point to fail at, and the marker recording that it did.
 FAULT_VARIABLE = "DUE_WORK_FAULT"
@@ -143,14 +145,29 @@ class ProcessHistory(ExpectedOutcome[HandleT, ObservationT]):
     #: The named faults the child survives: it fails there and lives on.
     failure_points: tuple[str, ...] = ()
 
+    #: Independent expectations for the observation at named death or failure points.
+    #: Omit a point to check only its final outcome. None is a valid observation.
+    expected_at_fault: dict[str, ObservationT] = {}
+
     #: Optional: what the histories leave, checked in the same run as the verdict.
     findings: Findings | None = None
+
+    def model_post_init(self, _context: Any) -> None:
+        unknown = set(self.expected_at_fault).difference(self.death_points, self.failure_points)
+        if unknown:
+            raise ObligationContractDesignError(
+                f"{self.name}: expected_at_fault names undeclared death or failure points: {sorted(unknown)}"
+            )
 
 
 def _run(history: ProcessHistory[Any, Any], point: str | None) -> HistoryRun:
     handle, status, *at_fault = history.run(point)
     expected = history.expected_for(handle)
     midway = at_fault[0] if at_fault else history.observe(handle)
+    if status != 0 and point is not None and point in history.expected_at_fault:
+        assert_expected_outcome(
+            f"{history.name} at {point!r} before recovery", history.expected_at_fault[point], midway
+        )
     history.recover(handle)
     if point is None:
         label = "normal operation"
