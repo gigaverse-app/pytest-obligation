@@ -125,6 +125,52 @@ def test_literal_liveness_check_skips_transaction_probe(monkeypatch: pytest.Monk
     assert worker.commits == 0
 
 
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ('SELECT "app_t"."id" FROM "app_t" WHERE ("app_t"."id" = %s AND "app_t"."x" IN (%s, %s)) LIMIT 21', True),
+        ('SELECT COUNT(*) AS "__count" FROM "app_t" WHERE "app_t"."status" = \'ok; FOR UPDATE\'', True),
+        ('SELECT COALESCE("a", %s), MAX("b") FROM "app_t" /* comment */ WHERE ("c" IS NOT NULL)', True),
+        ("SELECT fail_attempt(%s)", False),
+        ("SELECT(fail_attempt(%s))", False),
+        ('SELECT "fail_attempt"(%s)', False),
+        ("SELECT public.count(*) FROM t", False),
+        ("SELECT /* outer /* inner */ outer */ fail_attempt/* c */(%s)", False),
+        ('SELECT "id" FROM "app_t" WHERE "id" = %s FOR UPDATE', False),
+        ('SELECT "id" FROM "app_t" WHERE "id" = %s FOR SHARE', False),
+        ('SELECT "id" INTO tmp_t FROM "app_t"', False),
+        ("SELECT 1; INSERT INTO t VALUES (1)", False),
+        ("SELECT $$body$$", False),
+        ("SELECT /* unterminated", False),
+        ("SELECT a.id FROM a, readable", False),
+        ("SELECT * FROM (SELECT value FROM readable) sub", False),
+    ],
+)
+def test_pure_read_select_classifier_is_conservative(sql: str, expected: bool) -> None:
+    from pytest_obligation.integrations.django.writes import is_pure_read_select
+
+    assert is_pure_read_select(sql) is expected
+
+
+def test_plain_base_table_select_skips_transaction_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pytest_obligation.integrations.django import writes
+
+    pk = _running()
+    probed: list[str] = []
+    original_run = writes._run
+
+    def spy_run(database: Any, sql: str, *, fetch: bool = False) -> Any:
+        probed.append(sql)
+        return original_run(database, sql, fetch=fetch)
+
+    monkeypatch.setattr(writes, "_run", spy_run)
+    with django_worker_killer(None) as worker:
+        assert _status(pk) == Status.RUNNING
+        assert ref.LifecycleAttempt.objects.filter(pk=pk).count() == 1
+    assert probed == []
+    assert worker.commits == 0
+
+
 @pytest.mark.parametrize("command", ["UPDATE", "DELETE"])
 def test_a_function_write_in_a_zero_row_statement_counts_as_a_commit(command: str) -> None:
     pk = _running()
@@ -271,5 +317,21 @@ def test_autocommit_view_that_writes_is_a_crash_boundary() -> None:
         with django_worker_killer(None) as worker:
             cursor.execute("SELECT n FROM observed_update")
             assert cursor.fetchone() == (1,)
+    assert _status(pk) == Status.COMPLETE
+    assert worker.commits == 1
+
+
+def test_autocommit_subquery_view_that_writes_is_a_crash_boundary() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"CREATE FUNCTION pg_temp.mark_complete_subquery() RETURNS int LANGUAGE sql AS "
+            f"$$ UPDATE {table} SET status = 'complete' WHERE id = {pk} RETURNING {pk} $$"
+        )
+        cursor.execute("CREATE TEMP VIEW observed_subquery_update AS SELECT pg_temp.mark_complete_subquery() AS n")
+        with django_worker_killer(None) as worker:
+            cursor.execute(f"SELECT id FROM {table} WHERE id IN (SELECT n FROM observed_subquery_update)")
+            assert cursor.fetchone() == (pk,)
     assert _status(pk) == Status.COMPLETE
     assert worker.commits == 1
