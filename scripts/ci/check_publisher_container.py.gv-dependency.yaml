@@ -1,0 +1,12 @@
+dependencies:
+  - inputs:
+      - "//**/*.cjs"
+      - "//publish/Dockerfile"
+      - "//publish/Dockerfile.dockerignore"
+      - "//publish/render.py"
+      - "//publish/requirements.txt"
+      - "//package/src/**/*"
+    kind: content
+    reason: >-
+      Node loads the publisher and preview modules. The sandbox builds the publisher image,
+      whose Dockerfile copies the renderer, locked requirements and the package source.
