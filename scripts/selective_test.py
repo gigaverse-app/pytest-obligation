@@ -46,6 +46,8 @@ def _plan_in_selector_env(
     wt = importlib.import_module("pytest_selective.working_tree")
 
     head = wt.snapshot_working_tree(ROOT) if working_tree and not full else "HEAD"
+    if full:
+        base = head  # Infer the current lane roots without consulting comparison history.
     resolved = lane_inference.resolve(ROOT, base, head, ROOT / LANE_FILE)
     decision = planner.plan_work(ROOT, resolved.config, base, head, full=full, rules=resolved.rules)
     plans: dict[str, dict[str, Any]] = {}
