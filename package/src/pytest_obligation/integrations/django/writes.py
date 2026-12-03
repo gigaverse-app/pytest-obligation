@@ -109,6 +109,156 @@ def require_postgresql(alias: str, reading: str, because: str) -> None:
     )
 
 
+#: Unqualified SQL keywords and built-in read-only aggregates/expressions that may
+#: legally precede ``(`` in a pure read-only ``SELECT`` without invoking a user function.
+#: Schema-qualified calls (``schema.func(``) and quoted names (``"func"(``) are always excluded.
+_PURE_SELECT_PARENS = frozenset(
+    {
+        "ALL",
+        "AND",
+        "ANY",
+        "ARRAY",
+        "AS",
+        "AVG",
+        "BETWEEN",
+        "CASE",
+        "CAST",
+        "COALESCE",
+        "COUNT",
+        "DISTINCT",
+        "ELSE",
+        "EXCEPT",
+        "EXISTS",
+        "EXTRACT",
+        "FILTER",
+        "FROM",
+        "GREATEST",
+        "GROUP",
+        "HAVING",
+        "ILIKE",
+        "IN",
+        "INTERSECT",
+        "IS",
+        "JOIN",
+        "LATERAL",
+        "LEAST",
+        "LIKE",
+        "LIMIT",
+        "MAX",
+        "MIN",
+        "NOT",
+        "NULLIF",
+        "OFFSET",
+        "ON",
+        "OR",
+        "ORDER",
+        "OVER",
+        "PARTITION",
+        "ROW",
+        "SELECT",
+        "SIMILAR",
+        "SOME",
+        "SUM",
+        "THEN",
+        "UNION",
+        "USING",
+        "VALUES",
+        "WHEN",
+        "WHERE",
+    }
+)
+
+_FOR_LOCK_RE = re.compile(r"\bFOR\s+(?:UPDATE|NO\s+KEY\s+UPDATE|SHARE|KEY\s+SHARE)\b", re.IGNORECASE)
+_INTO_RE = re.compile(r"\bINTO\b", re.IGNORECASE)
+_BEFORE_PAREN_RE = re.compile(r'(?:(\.\s*)|(")|(\b[A-Za-z_][A-Za-z0-9_]*))\s*\(')
+
+
+def _strip_comments_and_strings(sql: str) -> str | None:
+    """Strip SQL comments and blank single-quoted literals; return None on syntax too exotic for the fast path."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "$":
+            # Dollar-quoted string or parameter syntax: take the safe slow path.
+            return None
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            out.append(" ")
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if sql[j] == "/" and j + 1 < n and sql[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif sql[j] == "*" and j + 1 < n and sql[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            if depth != 0:
+                return None
+            out.append(" ")
+            i = j
+            continue
+        if ch in ("E", "e") and i + 1 < n and sql[i + 1] == "'":
+            # Escaped string literal: take the safe slow path rather than duplicating backslash rules.
+            return None
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            else:
+                return None
+            out.append("''")
+            i = j + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def is_pure_read_select(sql: str) -> bool:
+    """
+    Conservative fast-path check: True only when an autocommit ``SELECT`` cannot write or lock rows.
+
+    A ``SELECT`` with no semicolon, no ``INTO``, no ``FOR UPDATE/SHARE`` row-lock clause,
+    and no function calls outside :data:`_PURE_SELECT_PARENS` cannot assign a PostgreSQL
+    transaction id. Anything else falls back to the single-statement transaction probe.
+    """
+    cleaned = _strip_comments_and_strings(sql)
+    if cleaned is None:
+        return False
+    if ";" in cleaned or _INTO_RE.search(cleaned) or _FOR_LOCK_RE.search(cleaned):
+        return False
+    for match in _BEFORE_PAREN_RE.finditer(cleaned):
+        dot, quote, ident = match.groups()
+        if dot or quote:
+            return False
+        assert ident is not None
+        # Check if this identifier is itself schema-qualified (preceded by a dot).
+        start = match.start(3)
+        prev = start - 1
+        while prev >= 0 and cleaned[prev].isspace():
+            prev -= 1
+        if prev >= 0 and cleaned[prev] == ".":
+            return False
+        if ident.upper() not in _PURE_SELECT_PARENS:
+            return False
+    return True
+
+
 def execute_reporting_autocommit_write(
     execute: Callable[..., Any], sql: str, params: Any, many: bool, context: dict[str, Any]
 ) -> tuple[Any, bool]:
@@ -123,9 +273,11 @@ def execute_reporting_autocommit_write(
     explicit single-statement transaction, and PostgreSQL's transaction-id
     assignment decides: an xid is assigned exactly when the transaction wrote
     (a row lock or an explicit allocation assigns one too, so this can only
-    over-count a boundary, never miss one). That is autocommit's own semantics
-    made observable. Other statements report through their command status,
-    which also keeps utility statements that refuse a transaction block out of one.
+    over-count a boundary, never miss one). Pure read-only ``SELECT`` queries
+    without function calls, ``INTO``, or row-locking clauses skip the wrapper
+    so ordinary reads pay one database round-trip instead of four. Other
+    statements report through their command status, which also keeps utility
+    statements that refuse a transaction block out of one.
 
     A transaction someone else owns is never begun or ended here. The server's
     own transaction status is consulted as well as Django's autocommit flag,
@@ -147,6 +299,8 @@ def execute_reporting_autocommit_write(
     if keyword not in _TRANSACTIONAL_STATEMENTS:
         result = execute(sql, params, many, context)
         return result, row_write(sql, context["cursor"]) is not None
+    if not many and keyword == "SELECT" and is_pure_read_select(sql):
+        return execute(sql, params, many, context), False
     _run(database, "BEGIN")
     try:
         result = execute(sql, params, many, context)

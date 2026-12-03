@@ -299,6 +299,8 @@ class Host(HarnessModel):
     handoff_runner: Callable[[Callable[[], object]], None] | None = None
     #: Run commit callbacks as they would after the worker commits, including under test transactions.
     commit_scope: Callable[[], AbstractContextManager[Any]] = nullcontext
+    #: Batch bulk row-seeding loops into one transaction when running in autocommit.
+    seeding_scope: Callable[[], AbstractContextManager[Any]] = nullcontext
     #: Enumerate and validate integration-owned owed-row cases without importing a framework in core.
     #: Optional framework check for a claimed absence of a retry budget in the recovery selection.
     assert_no_retry_budget: Callable[[str, Callable[[], Any]], None] | None = None

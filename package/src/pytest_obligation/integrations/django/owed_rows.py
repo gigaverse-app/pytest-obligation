@@ -747,7 +747,7 @@ def worker_transaction() -> Iterator[None]:
     if not connection.in_atomic_block:
         yield
         return
-    savepoint = transaction.savepoint()
+    savepoint = getattr(transaction, "savepoint_create", transaction.savepoint)()
     try:
         yield
     finally:
