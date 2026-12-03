@@ -15,24 +15,28 @@ repo="$(cd "$here/../.." && pwd)"
 saleor="$repo/demos/.upstream/saleor"
 export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$saleor/.venv}"
 
-# Saleor's own requires-python picks its interpreter, whatever a caller set in UV_PYTHON.
-(cd "$saleor" && env -u UV_PYTHON uv sync --frozen --quiet)
-# The harness takes its version from git tags; a checkout without them still installs, as 0.0.0.
-# hatch-vcs reads only the generic override, not setuptools-scm's per-package one.
-if ! git -C "$repo" describe --tags >/dev/null 2>&1; then
-  export SETUPTOOLS_SCM_PRETEND_VERSION="${SETUPTOOLS_SCM_PRETEND_VERSION:-0.0.0}"
+if [[ "${SALEOR_SKIP_SYNC:-0}" != "1" || ! -x "$UV_PROJECT_ENVIRONMENT/bin/python" ]]; then
+  # Saleor's own requires-python picks its interpreter, whatever a caller set in UV_PYTHON.
+  (cd "$saleor" && env -u UV_PYTHON uv sync --frozen --quiet)
+  # The harness takes its version from git tags; a checkout without them still installs, as 0.0.0.
+  # hatch-vcs reads only the generic override, not setuptools-scm's per-package one.
+  if ! git -C "$repo" describe --tags >/dev/null 2>&1; then
+    export SETUPTOOLS_SCM_PRETEND_VERSION="${SETUPTOOLS_SCM_PRETEND_VERSION:-0.0.0}"
+  fi
+  uv pip install --quiet --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps -e "$repo/package"
 fi
-uv pip install --quiet --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps -e "$repo/package"
 
 # Exploration is opt-in. Take its exact tooling versions from the harness lock,
 # without replacing any of Saleor's pinned runtime packages.
 for argument in "$@"; do
   if [[ "$argument" == --due-work-explore* ]]; then
-    exploration_requirements="$(mktemp)"
-    (cd "$repo" && uv export --all-packages --frozen --no-default-groups --extra exploration --no-emit-project --no-hashes) \
-      | sed -n -e '/^hypothesis==/p' -e '/^sortedcontainers==/p' > "$exploration_requirements"
-    uv pip install --quiet --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps -r "$exploration_requirements"
-    rm "$exploration_requirements"
+    if ! "$UV_PROJECT_ENVIRONMENT/bin/python" -c "import hypothesis, sortedcontainers" >/dev/null 2>&1; then
+      exploration_requirements="$(mktemp)"
+      (cd "$repo" && uv export --all-packages --frozen --no-default-groups --extra exploration --no-emit-project --no-hashes) \
+        | sed -n -e '/^hypothesis==/p' -e '/^sortedcontainers==/p' > "$exploration_requirements"
+      uv pip install --quiet --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps -r "$exploration_requirements"
+      rm "$exploration_requirements"
+    fi
     break
   fi
 done

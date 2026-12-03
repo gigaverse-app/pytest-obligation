@@ -14,7 +14,7 @@ import redis
 
 
 @contextmanager
-def redis_server(*, executable: str = "redis-server") -> Iterator[str]:
+def redis_server(*, executable: str = "redis-server", databases: int = 32) -> Iterator[str]:
     """Yield a private TCP URL, then stop the owned process, even after failures.
 
     No environment URL or default database is reused. Each context owns its
@@ -40,6 +40,8 @@ def redis_server(*, executable: str = "redis-server") -> Iterator[str]:
                     unix_socket,
                     "--unixsocketperm",
                     "700",
+                    "--databases",
+                    str(databases),
                     "--save",
                     "",
                     "--appendonly",
@@ -75,18 +77,19 @@ def redis_server(*, executable: str = "redis-server") -> Iterator[str]:
 
 
 @contextmanager
-def redis_environment() -> Iterator[dict[str, str]]:
+def redis_environment(*, databases: int = 32) -> Iterator[dict[str, str]]:
     """Own two servers and yield a subprocess environment with isolated endpoints.
 
     The caller's environment is untouched. Celery endpoint overrides are removed
     so each test worker can derive its databases from the owned REDIS_URL.
     """
-    with redis_server() as server, redis_server() as fault_broker:
+    with redis_server(databases=databases) as server, redis_server() as fault_broker:
         env = {
             **os.environ,
             "REDIS_URL": server,
             "CELERY_OWN_BROKER_URL": fault_broker,
             "PYTEST_OBLIGATION_REDIS_RESET": "1",
+            "PYTEST_OBLIGATION_REDIS_DATABASES": str(databases),
         }
         # Celery's environment override would defeat the per-xdist-worker URLs
         # derived from REDIS_URL by the test application. Never inherit one.

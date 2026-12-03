@@ -5,9 +5,11 @@ Every RQ case empties its database, and every Celery case its broker, result
 backend and records, so two workers sharing one would wipe each other's work.
 Run serially, the suites keep their databases (RQ 14, Celery 10 to 12, or
 the URLs in ``REDIS_URL`` and ``CELERY_*``); under xdist, worker ``gwN`` takes
-databases ``4N`` to ``4N + 3`` on ``REDIS_URL``'s server, so four workers use all
-16 of a default Redis. A Celery worker's child processes inherit
-``PYTEST_XDIST_WORKER``, so they read the same databases as the test that ran them.
+databases ``4N`` to ``4N + 3`` on ``REDIS_URL``'s server (up to 4 workers on a
+default 16-database Redis, or more when ``PYTEST_OBLIGATION_REDIS_DATABASES``
+matches the server's ``--databases`` setting). A Celery worker's child processes
+inherit ``PYTEST_XDIST_WORKER``, so they read the same databases as the test
+that ran them.
 """
 
 import os
@@ -31,10 +33,11 @@ def redis_url(role: str) -> str:
     worker = os.environ.get("PYTEST_XDIST_WORKER")
     if worker is None:
         return os.environ.get(variable) or _with_database(_server(), database)
+    databases = int(os.environ.get("PYTEST_OBLIGATION_REDIS_DATABASES", _DATABASES))
     database = int(worker.removeprefix("gw")) * len(_ROLES) + _ROLES.index(role)
-    assert database < _DATABASES, (
-        f"xdist worker {worker} would need Redis database {database}; each worker takes {len(_ROLES)} of a "
-        f"default Redis's {_DATABASES}, so run the Redis suites with at most {_DATABASES // len(_ROLES)} workers"
+    assert database < databases, (
+        f"xdist worker {worker} would need Redis database {database}; each worker takes {len(_ROLES)} of "
+        f"this Redis server's {databases}, so run the Redis suites with at most {databases // len(_ROLES)} workers"
     )
     return _with_database(_server(), database)
 

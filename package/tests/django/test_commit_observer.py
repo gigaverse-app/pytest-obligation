@@ -152,6 +152,50 @@ def test_read_probe_batches_on_supported_psycopg3_connections(monkeypatch: pytes
     assert worker.commits == 0
 
 
+def test_autocommit_dml_probe_batches_on_supported_psycopg3_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    from django.db import IntegrityError
+    from django.db.backends.postgresql.psycopg_any import is_psycopg3
+
+    if not is_psycopg3:
+        pytest.skip("psycopg2 uses the serial transaction probe")
+    from psycopg import Pipeline
+
+    if not Pipeline.is_supported():
+        pytest.skip("libpq does not support pipelines")
+
+    pk = _running()
+    raw = connection.connection
+    pipelines = []
+    original = raw.pipeline
+
+    def counted():
+        pipelines.append(1)
+        return original()
+
+    monkeypatch.setattr(raw, "pipeline", counted)
+    table = ref.LifecycleAttempt._meta.db_table
+    with django_worker_killer(None) as worker:
+        created = ref.LifecycleAttempt.objects.create(status=Status.RUNNING)
+        updated = ref.LifecycleAttempt.objects.filter(pk=pk).update(status=Status.COMPLETE)
+        no_op = ref.LifecycleAttempt.objects.filter(pk=pk, status="no such status").update(status=Status.RUNNING)
+        with pytest.raises(IntegrityError), connection.cursor() as cursor:
+            cursor.execute(f"INSERT INTO {table} (id, status) VALUES (%s, %s)", [pk, Status.RUNNING])
+        deleted, _ = ref.LifecycleAttempt.objects.filter(pk=created.pk).delete()
+    assert updated == 1
+    assert no_op == 0
+    assert deleted == 1
+    assert _status(pk) == Status.COMPLETE
+    # create, update, zero-row update, failing insert, delete (each single statement batches into 1 pipeline)
+    assert len(pipelines) >= 5
+    # create + update + delete = 3 committed writes; zero-row update and rolled-back insert do not count
+    assert worker.commits == 3
+    with pytest.raises(WorkerDied), django_worker_killer(1) as killed:
+        ref.LifecycleAttempt.objects.filter(pk=pk).update(status=Status.RUNNING)
+    assert killed.dead
+    assert killed.commits == 1
+    assert _status(pk) == Status.RUNNING
+
+
 @pytest.mark.parametrize("command", ["UPDATE", "DELETE"])
 def test_a_function_write_in_a_zero_row_statement_counts_as_a_commit(command: str) -> None:
     pk = _running()
