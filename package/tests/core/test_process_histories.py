@@ -199,3 +199,47 @@ def test_recovery_inside_the_run_counts_when_the_run_observed_its_fault(ledger_h
 def test_recovery_inside_the_run_is_invisible_without_the_observation_at_the_fault(ledger_host: object) -> None:
     with pytest.raises(AssertionError, match="recovery changed the observation in none of them"):
         assert_process_deaths_converge(_recovered_inside_the_run(at_fault=False))
+
+
+def test_correct_final_outcome_cannot_hide_missing_receipt_at_death(ledger_host: object) -> None:
+    history = _history(("after_acknowledgement",)).model_copy(update={"expected": ("complete", 1)})
+    assert_process_deaths_converge(history)
+    missing_receipt = history.model_copy(update={"expected_at_fault": {"after_acknowledgement": ("running", 1)}})
+    with pytest.raises(
+        AssertionError, match=r"after_acknowledgement.*before recovery.*expected .*running.*1.*observed .*running.*0"
+    ):
+        assert_process_deaths_converge(missing_receipt)
+
+
+@pytest.mark.parametrize("inside_run", [True, False])
+def test_fault_expectation_observes_original_boundary(ledger_host: object, inside_run: bool) -> None:
+    history = _recovered_inside_the_run(at_fault=True) if inside_run else _history(("before_send",))
+    assert_process_deaths_converge(history.model_copy(update={"expected_at_fault": {"before_send": ("running", 0)}}))
+
+
+def test_fault_expectation_may_be_none_at_a_survived_failure(ledger_host: object) -> None:
+    history = ProcessHistory(
+        name="before_send",
+        initial=None,
+        run=_run,
+        observe=lambda attempt: None if ref.status_and_notifications(attempt)[0] == "running" else "delivered",
+        expected="delivered",
+        recover=ref.recover_after_death,
+        death_points=(),
+        failure_points=("refused",),
+        expected_at_fault={"refused": None},
+    )
+    assert_process_deaths_converge(history)
+    with pytest.raises(AssertionError, match="refused.*before recovery"):
+        assert_pinned_process_outcomes(
+            history.model_copy(update={"expected_at_fault": {"refused": "delivered"}}),
+            delivered="delivered",
+            outcomes={},
+        )
+
+
+def test_stale_fault_expectation_is_a_declaration_error() -> None:
+    from pytest_obligation.models import ObligationContractDesignError
+
+    with pytest.raises(ObligationContractDesignError, match="after_send"):
+        _history(("before_send",)).model_copy(update={"expected_at_fault": {"after_send": None}})

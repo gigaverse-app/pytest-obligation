@@ -112,7 +112,7 @@ class RoutingTests(RoutingSnapshot):
 
     def test_publisher_container_dependencies_start_its_consumers(self):
         # The sandbox smoke builds the publisher container from them; the contracts lane's Node tests do not.
-        for path in ("publish/requirements.txt", "publish/Dockerfile"):
+        for path in ("publish/requirements.txt", "publish/Dockerfile", "publish/Dockerfile.dockerignore"):
             with self.subTest(path=path):
                 self.assertEqual(self.selection(path), {"actions"})
 
@@ -187,6 +187,7 @@ class RoutingTests(RoutingSnapshot):
         self.assertEqual(self.selection("report/action.yml"), {"actions", "contracts"})
         self.assertEqual(self.selection("publish/action.yml"), {"actions", "contracts"})
         self.assertEqual(self.selection("preview/preview.cjs"), {"actions", "contracts"})
+        self.assertEqual(self.selection("preview/new-helper.cjs"), {"actions", "contracts"})
 
     def test_python_changes_still_typecheck(self):
         self.assertIn("typecheck", self.selection("package/src/pytest_obligation/host.py"))

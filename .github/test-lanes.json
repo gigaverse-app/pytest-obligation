@@ -95,19 +95,6 @@
         "lane:actions"
       ],
       "reason": "the check action and due-work-harness check scan every Python file in the example adopter for handoff sites"
-    },
-    {
-      "name": "publisher-container",
-      "when": [
-        "publish/Dockerfile",
-        "publish/Dockerfile.dockerignore",
-        "publish/requirements.txt",
-        "publish/render.py"
-      ],
-      "select": [
-        "lane:actions"
-      ],
-      "reason": "publish/sandbox.test.cjs builds and runs the publisher container from them"
     }
   ]
 }
