@@ -14,6 +14,7 @@ each fail their half of the pair.
 """
 
 from collections.abc import Callable
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -361,3 +362,67 @@ def test_generated_profile_c_proofs_reject_unwired_faults(field, proof, post):
     )
     with pytest.raises(AssertionError, match="must fire exactly once"):
         proof(example)
+
+
+def test_generated_profile_c_contract_cases_exercise_opt_in_fault_proofs() -> None:
+    from pytest_obligation.contract import Claim, ObligationContract, Profile, contract_cases
+    from tests.core.contract.declarations import dispositions
+
+    def _profile_c_cases(*, pre_mode: str, post_mode: str) -> dict[str, Any]:
+        def ambiguity_factory() -> AmbiguityAware:
+            # ARRANGE: fresh in-memory machine with opt-in pre-call and post-call faults.
+            # REAL PRODUCTION: harness reference InMemoryMachine transitions and selection.
+            # EXTERNAL SEAM: PoisonSwitch injects pre-call refusal and post-call classification failure.
+            # OBSERVE: open_attempt, state_of, due_work_ids and provider_calls assertions.
+            machine = _InMemoryMachine()
+            if pre_mode == "ok":
+                pre_fault = machine.pre_call_refusal_fault()
+            else:
+                pre_fault = _fault(
+                    lambda row_id, token: machine.start_attempt(row_id, token) if pre_mode == "broken" else None,
+                    post=False,
+                    wired=pre_mode != "unwired",
+                )
+            if post_mode == "ok":
+                post_fault = machine.post_call_classification_fault()
+            else:
+
+                def broken_post(row_id: int, _token: UUID) -> None:
+                    machine.rows[row_id].state = "READY"
+
+                post_fault = _fault(broken_post, post=True, wired=post_mode != "unwired")
+            return _binding(machine).model_copy(
+                update={
+                    "refuse_before_provider_call": pre_fault,
+                    "fail_classification_once": post_fault,
+                }
+            )
+
+        contract = ObligationContract(
+            name="profile c opt-in faults",
+            profiles=dispositions(C=Claim()),
+            ambiguity=ambiguity_factory,
+        )
+        return {p.id: p.values[0] for p in contract_cases(contract) if p.values[0].profile is Profile.C}
+
+    passing = _profile_c_cases(pre_mode="ok", post_mode="ok")
+    assert "C-assert_dead_claim_without_attempt_is_retryable" in passing
+    assert "C-assert_dead_claim_with_open_attempt_is_ambiguous" in passing
+    for case in passing.values():
+        case.run()
+
+    unwired_pre = _profile_c_cases(pre_mode="unwired", post_mode="ok")
+    with pytest.raises(AssertionError, match="must fire exactly once"):
+        unwired_pre["C-assert_dead_claim_without_attempt_is_retryable"].run()
+
+    broken_pre = _profile_c_cases(pre_mode="broken", post_mode="ok")
+    with pytest.raises(AssertionError, match="pre-call refusal left an OPEN attempt"):
+        broken_pre["C-assert_dead_claim_without_attempt_is_retryable"].run()
+
+    unwired_post = _profile_c_cases(pre_mode="ok", post_mode="unwired")
+    with pytest.raises(AssertionError, match="must fire exactly once"):
+        unwired_post["C-assert_dead_claim_with_open_attempt_is_ambiguous"].run()
+
+    broken_post = _profile_c_cases(pre_mode="ok", post_mode="broken")
+    with pytest.raises(AssertionError, match="returned the row to ordinary due work"):
+        broken_post["C-assert_dead_claim_with_open_attempt_is_ambiguous"].run()

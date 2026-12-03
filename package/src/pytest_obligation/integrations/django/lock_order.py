@@ -274,10 +274,12 @@ class LockOrderRecorder(MutableHarnessModel):
         ends = keyword in ("COMMIT", "ROLLBACK", "END", "ABORT") and not _ROLLBACK_TO_SAVEPOINT.match(
             statement_text(sql)
         )
-        result = execute(sql, params, many, context)
         if ends:
-            self.finish()
-            return result
+            try:
+                return execute(sql, params, many, context)
+            finally:
+                self.finish()
+        result = execute(sql, params, many, context)
         locks = row_locks(sql)
         if locks:
             new_tables = _distinct(lock.table for lock in locks if lock.table not in self._tables)
@@ -303,8 +305,10 @@ def record_lock_order(label: str, using: str = DEFAULT_DB_ALIAS) -> Iterator[Loc
 
     def boundary(method: Callable[[], None]) -> Callable[[], None]:
         def finish() -> None:
-            method()
-            recorder.finish()
+            try:
+                method()
+            finally:
+                recorder.finish()
 
         return finish
 

@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from django.db import connection, transaction
+from django.db import IntegrityError, connection, transaction
 from django.test.utils import CaptureQueriesContext
 
 from pytest_obligation.integrations._internal.postgres_sql import bare_identifiers
@@ -507,3 +507,31 @@ def test_independent_ctes_cannot_establish_an_order_between_their_targets(two_ta
     assert_consistent_lock_order(
         [*recorder.sequences, LockSequence(label="other", tables=("lock_order_b", "lock_order_a"))]
     )
+
+
+def test_a_failed_commit_does_not_merge_locks_into_the_next_transaction(two_tables: None) -> None:
+    # A deferred constraint error aborts and ends the transaction at COMMIT time.
+    # Its recorded locks must be flushed even though commit() raised.
+    with connection.cursor() as cursor:
+        cursor.execute(
+            'CREATE TABLE "lock_order_deferred" (id integer PRIMARY KEY, '
+            'parent_id integer REFERENCES "lock_order_a"(id) DEFERRABLE INITIALLY DEFERRED)'
+        )
+    try:
+        with record_lock_order("deferred") as recorder:
+            transaction.set_autocommit(False)
+            try:
+                _lock("lock_order_a")
+                with connection.cursor() as cursor:
+                    cursor.execute('INSERT INTO "lock_order_deferred" VALUES (1, 999)')
+                with pytest.raises(IntegrityError):
+                    transaction.commit()
+                # PostgreSQL already ended the aborted transaction; the next statement starts a new one.
+                _lock("lock_order_b")
+                transaction.commit()
+            finally:
+                transaction.set_autocommit(True)
+        assert recorder.sequences == []
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute('DROP TABLE "lock_order_deferred"')

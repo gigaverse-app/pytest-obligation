@@ -104,7 +104,7 @@ def suppress_updates_with_trigger(
                 )
             )
             cursor.execute(sql.SQL("DROP FUNCTION IF EXISTS {fn}()").format(fn=sql.Identifier(function_name)))
-            cursor.execute(sql.SQL("DROP SEQUENCE {}").format(sql.Identifier(sequence_name)))
+            cursor.execute(sql.SQL("DROP SEQUENCE IF EXISTS {}").format(sql.Identifier(sequence_name)))
 
 
 # Django cursor wrappers are thread-local. Patch their shared execution entry point
