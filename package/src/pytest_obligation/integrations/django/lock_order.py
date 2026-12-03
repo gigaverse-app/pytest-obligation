@@ -10,6 +10,8 @@ edges. A cycle in that graph is a pair of transactions, or a longer ring of
 them, that can deadlock each other, and the failure names a witness
 transaction for each edge.
 
+Contract: ``contracts/pytest_obligation/integrations/django/lock_order/savepoints/``.
+
 Use :func:`record_lock_order` around production paths that share rows, or the
 ``lock_order`` pytest fixture, and finish with
 :func:`assert_consistent_lock_order`. The fixture checks each test's

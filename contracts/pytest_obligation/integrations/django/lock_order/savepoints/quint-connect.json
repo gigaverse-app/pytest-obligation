@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "name": "savepoint-lock-order",
+  "description": "Rollback changes which row locks can precede later acquisitions and preserves every earlier witnessed order.",
+  "root": "../../../../../..",
+  "attest": {"package": "pytest_obligation", "source": "package/src"},
+  "module": "savepoint_lock_order",
+  "invariant": "contract",
+  "model": "model.qnt",
+  "sources": ["package/src/pytest_obligation/integrations/django/lock_order.py"],
+  "actions": {
+    "init": "Begin an empty acquisition history",
+    "lockRow": "Lock the row in the named table with SELECT FOR UPDATE",
+    "save": "Create a named SQL savepoint",
+    "rollbackTo": "Roll back to the newest savepoint with this name",
+    "release": "Release the newest savepoint with this name",
+    "inspect": "Read both directions of the recorded lock order"
+  },
+  "witnesses": ["releaseRetainsLockTest", "rollbackReversesOrderTest", "rollbackKeepsEvidenceTest", "shadowedNameTest", "rollbackOuterTest"],
+  "mutants": [
+    {"name": "shipped-1e88901", "description": "The pre-245 recorder retains rolled-back acquisitions."},
+    {"name": "forget-observed-order", "description": "Rollback discards edges witnessed before it released locks."}
+  ],
+  "bugs_found": [{
+    "summary": "The recorder treated a lock released on savepoint rollback as still held, reversing the reported order after reacquisition.",
+    "fixed_in": "#245",
+    "found_by": "PostgreSQL reproduction during review of #242, subsequently encoded as a Quint witness",
+    "regression_test": "package/tests/django/test_lock_order.py::test_savepoint_decides_whether_first_lock_survives",
+    "mutant": "shipped-1e88901"
+  }],
+  "bounds": {"seed": 20261203, "max_samples": 180, "n_traces": 16, "max_steps": 10},
+  "limits": ["One transaction, two tables with one row each, two savepoint names, and nesting depth two.", "Blocking row locks only. A separate two-session NOWAIT test checks PostgreSQL lock ownership."]
+}

@@ -68,6 +68,20 @@ jobs:
           fromJSON(needs.select-tests.outputs.lanes).quint) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGPORT: "5432"
+      PGDATABASE: pytest_obligation
     permissions:
       contents: read
       pull-requests: write # The Quint contract report's sticky comment.

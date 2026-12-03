@@ -18,6 +18,8 @@ uv run --no-sync pytest -c contracts/quint.ini contracts --quint-require-complet
 [`quint.ini`](quint.ini)'s `quint_required_contracts` ran every case; CI passes it. Leave it off to
 run one contract's directory or to `--quint-replay` a saved trace.
 
+The savepoint contract uses PostgreSQL. Supply the same `PG*` connection settings as for the Django self-tests.
+
 ## Contracts
 
 `contracts/` mirrors the import path of the code each contract models: the contract for
@@ -25,6 +27,7 @@ run one contract's directory or to `--quint-replay` a saved trace.
 
 | Contract | Models | Real bug it found |
 | --- | --- | --- |
+| [savepoint-lock-order](pytest_obligation/integrations/django/lock_order/savepoints/README.md) | Django recorder’s lock order across savepoint rollback and release | Reacquisition reversed the reported order (#245) |
 | [fenced-lease](pytest_obligation/references/in_memory/fenced_lease/README.md) | Profile B's reference owner, `references/in_memory.py::InMemoryOwner` | A reaped owner's token stayed valid until the next claim (#217) |
 | [report-merge](pytest_obligation/profiles/reporting/report_merge/README.md) | `profiles/reporting.py::merge_reports` | A rejected shard leaked evidence into the combined report (#210) |
 | [cost-baseline](pytest_obligation/_cost_plugin/cost_baseline/README.md) | `_cost_plugin.py::CostCompleteness` | Update mode pruned the baseline after incomplete runs (#208) |
