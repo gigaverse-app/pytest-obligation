@@ -650,14 +650,16 @@ def _patched_seam(call: ExternalCall, worker: _Worker) -> object:
 
 @contextmanager
 def _worker(
-    seams: tuple[ExternalCall, ...],
+    history: HandoffHistory[Any, Any],
     crash_after: int | None,
     crash_after_call: int | None,
     inject: _Injection | None,
     *,
+    seams: tuple[ExternalCall, ...] | None = None,
     include_fault_families: bool = True,
 ) -> Iterator[_Worker]:
     host = current_host()
+    active_seams = history.external_calls if seams is None else seams
     with ExitStack() as stack:
         database = stack.enter_context(host.worker_killer(crash_after)) if host.worker_killer is not None else None
         faults: dict[str, CountedFaults | None] = {}
@@ -669,7 +671,7 @@ def _worker(
             else:
                 faults[family.counted] = None
         worker = _Worker(database, faults, crash_after_call)
-        for call in seams:
+        for call in active_seams:
             stack.callback(_install(call.owner, call.attribute, _patched_seam(call, worker)))
         yield worker
 
@@ -769,7 +771,7 @@ def _run(
         recovery_calls = 0
         recovery_exercised: tuple[int, ...] = ()
         with delivery.session() as session:
-            with _worker(history.external_calls, crash_after, crash_after_call, inject) as worker:
+            with _worker(history, crash_after, crash_after_call, inject) as worker:
                 _execute_in_worker(
                     lambda: history.transition(handle),
                     worker,
@@ -793,10 +795,11 @@ def _run(
                 session.deliver()
             if crashing_recovery:
                 with _worker(
-                    recovery_seams,
+                    history,
                     recovery_crash_after,
                     recovery_crash_after_call,
                     None,
+                    seams=recovery_seams,
                     include_fault_families=False,
                 ) as rec_worker:
                     _execute_in_worker(
@@ -815,10 +818,11 @@ def _run(
                 _invoke_recovery(session, delivery, history)
             elif observe_recovery:
                 with _worker(
-                    recovery_seams,
+                    history,
                     None,
                     None,
                     None,
+                    seams=recovery_seams,
                     include_fault_families=False,
                 ) as rec_worker:
                     _execute_in_worker(
