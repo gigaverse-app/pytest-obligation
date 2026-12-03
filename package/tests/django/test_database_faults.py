@@ -1,9 +1,10 @@
 """Poison reaches PostgreSQL; only the production owner's rollback repairs it."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
 import pytest
-from django.db import DatabaseError, connection, transaction
+from django.db import DatabaseError, connection, connections, transaction
 from django.test.utils import CaptureQueriesContext, override_settings
 
 from pytest_obligation.host import current_host
@@ -81,7 +82,8 @@ class _RouteReadsToReplica:
         return "replica"
 
 
-def test_forbid_replica_reads_blocks_replica_routing_and_allows_primary() -> None:
+def test_forbid_replica_reads_blocks_replica_routing_and_allows_primary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(connections.databases, "replica", dict(connection.settings_dict))
     with ref.lifecycle_attempt_table():
         attempt = ref.LifecycleAttempt.objects.create(status=ref.Status.RUNNING)
         with override_settings(DATABASE_ROUTERS=[f"{__name__}._RouteReadsToReplica"]):
@@ -97,3 +99,39 @@ def test_forbid_replica_reads_refuses_empty_replica_set() -> None:
     with pytest.raises(ObligationContractDesignError, match="pass vacuously"):
         with forbid_replica_reads(replica_aliases=()):
             pass
+
+
+def test_replica_cursor_opened_by_worker_is_guarded() -> None:
+    def read():
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(1) as pool, forbid_replica_reads(["default"]):
+        with pytest.raises(AssertionError, match="executed a query on replica alias"):
+            pool.submit(read).result()
+
+
+def test_unknown_replica_alias_cannot_pass():
+    with pytest.raises(ObligationContractDesignError, match="unconfigured replica"), forbid_replica_reads(["typo"]):
+        pass
+
+
+def test_suppressed_count_observes_rolled_back_worker_attempt():
+    with ref.lifecycle_attempt_table():
+        attempt = ref.LifecycleAttempt.objects.create(status=ref.Status.RUNNING)
+
+        def update():
+            try:
+                with transaction.atomic():
+                    assert ref.LifecycleAttempt.objects.filter(pk=attempt.pk).update(status=ref.Status.COMPLETE) == 0
+                    transaction.set_rollback(True)
+            finally:
+                connections.close_all()
+
+        with suppress_updates_with_trigger(ref.LifecycleAttempt._meta.db_table) as hits, ThreadPoolExecutor(1) as pool:
+            assert hits() == 0
+            pool.submit(update).result()
+            assert hits() == 1

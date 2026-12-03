@@ -9,14 +9,17 @@
   touches a replica alias during a write, claim, or settlement path.
 """
 
+import threading
 import uuid
 from collections.abc import Callable, Collection, Hashable, Iterator
 from contextlib import ExitStack, contextmanager
 from typing import Any
+from unittest.mock import patch
 
 import pytest
-from django.db import DEFAULT_DB_ALIAS, DataError, connection, connections, router
+from django.db import DEFAULT_DB_ALIAS, DataError, connection, connections, router, transaction
 from django.db.backends.postgresql.psycopg_any import sql
+from django.db.backends.utils import CursorWrapper
 
 from pytest_obligation.integrations.django.selection import _mirrored_aliases
 from pytest_obligation.integrations.django.writes import require_postgresql
@@ -53,24 +56,20 @@ def suppress_updates_with_trigger(
     PostgreSQL silently skips the row update (0 rows affected, no SQL error),
     exposing claim or settlement paths that ignore ``rowcount == 0`` or
     trigger-suppressed writes. Yields a zero-argument callable returning how
-    many row updates the trigger suppressed.
+    many times the trigger fired, including updates from other sessions and rolled-back attempts.
+    To exercise worker connections, enter in autocommit so the installed trigger is visible.
     """
     require_postgresql(using, "trigger update suppression", "it installs a PL/pgSQL BEFORE UPDATE trigger")
     database = connections[using]
     token = uuid.uuid4().hex[:12]
     function_name = f"pytest_obligation_suppress_update_{token}"
     trigger_name = f"pytest_obligation_suppress_trg_{token}"
-    guc_name = f"pytest_obligation.suppressed_{token}"
+    sequence_name = f"pytest_obligation_suppressed_{token}"
 
     create_fn = sql.SQL(
         "CREATE FUNCTION {fn}() RETURNS trigger LANGUAGE plpgsql AS $$ "
-        "DECLARE n integer; "
-        "BEGIN "
-        "  n := COALESCE(NULLIF(current_setting({guc}, true), ''), '0')::integer; "
-        "  PERFORM set_config({guc}, (n + 1)::text, false); "
-        "  RETURN NULL; "
-        "END; $$"
-    ).format(fn=sql.Identifier(function_name), guc=sql.Literal(guc_name))
+        "BEGIN PERFORM nextval({sequence}::regclass); RETURN NULL; END; $$"
+    ).format(fn=sql.Identifier(function_name), sequence=sql.Literal(sequence_name))
 
     if when_sql is not None:
         create_trg = sql.SQL(
@@ -81,28 +80,62 @@ def suppress_updates_with_trigger(
             trg=sql.Identifier(trigger_name), tbl=sql.Identifier(table), fn=sql.Identifier(function_name)
         )
 
-    with database.cursor() as cursor:
-        cursor.execute("SELECT set_config(%s, '0', false)", [guc_name])
+    with transaction.atomic(using=using), database.cursor() as cursor:
+        cursor.execute(sql.SQL("CREATE SEQUENCE {}").format(sql.Identifier(sequence_name)))
         cursor.execute(create_fn)
         cursor.execute(create_trg)
 
     def suppressed_count() -> int:
         with database.cursor() as cursor:
-            cursor.execute("SELECT COALESCE(NULLIF(current_setting(%s, true), ''), '0')::integer", [guc_name])
-            row = cursor.fetchone()
-            return int(row[0]) if row is not None else 0
+            cursor.execute(
+                sql.SQL("SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {}").format(
+                    sql.Identifier(sequence_name)
+                )
+            )
+            return int(cursor.fetchone()[0])
 
     try:
         yield suppressed_count
     finally:
-        with database.cursor() as cursor:
+        with transaction.atomic(using=using), database.cursor() as cursor:
             cursor.execute(
                 sql.SQL("DROP TRIGGER IF EXISTS {trg} ON {tbl}").format(
                     trg=sql.Identifier(trigger_name), tbl=sql.Identifier(table)
                 )
             )
             cursor.execute(sql.SQL("DROP FUNCTION IF EXISTS {fn}()").format(fn=sql.Identifier(function_name)))
-            cursor.execute("SELECT set_config(%s, '', false)", [guc_name])
+            cursor.execute(sql.SQL("DROP SEQUENCE {}").format(sql.Identifier(sequence_name)))
+
+
+# Django cursor wrappers are thread-local. Patch their shared execution entry point
+# once while any scope is active, including on cursors opened before the probe.
+_replica_scopes: dict[object, tuple[frozenset[str], str]] = {}
+_replica_lock = threading.RLock()
+_replica_hooks = ExitStack()
+
+
+def _check_replica(alias: str, action: str) -> None:
+    with _replica_lock:
+        for aliases, label in _replica_scopes.values():
+            if alias in aliases:
+                raise AssertionError(f"{label}: {action} replica alias {alias!r}")
+
+
+def _install_replica_hooks(stack: ExitStack) -> None:
+    route = router.db_for_read
+    execute = CursorWrapper._execute_with_wrappers
+
+    def guarded_route(model: Any, **hints: Any) -> str:
+        alias = route(model, **hints)
+        _check_replica(alias, f"routed {model.__name__} to")
+        return alias
+
+    def guarded_execute(cursor: CursorWrapper, *args: Any, **kwargs: Any) -> Any:
+        _check_replica(cursor.db.alias, "executed a query on")
+        return execute(cursor, *args, **kwargs)
+
+    stack.enter_context(patch.object(router, "db_for_read", guarded_route))
+    stack.enter_context(patch.object(CursorWrapper, "_execute_with_wrappers", guarded_execute))
 
 
 @contextmanager
@@ -111,51 +144,26 @@ def forbid_replica_reads(
     *,
     label: str = "write path",
 ) -> Iterator[None]:
-    """
-    Fail immediately if any query executes on, or ORM read routing selects, a replica alias.
-
-    When ``replica_aliases`` is omitted, every alias whose ``TEST`` settings
-    declare a ``MIRROR`` is watched. At least one replica alias must exist so
-    the guard cannot pass vacuously when no replica is configured.
-    """
+    """Reject ORM read routing and SQL execution on the configured replicas across threads in this process."""
     aliases = frozenset(_mirrored_aliases() if replica_aliases is None else replica_aliases)
     if not aliases:
         raise ObligationContractDesignError(
-            "forbid_replica_reads requires at least one replica alias (pass replica_aliases= or configure "
-            "TEST.MIRROR in DATABASES); without one, the guard would pass vacuously"
+            "forbid_replica_reads needs a replica alias; an empty set would pass vacuously"
         )
-
-    def make_wrapper(alias: str) -> Callable[..., Any]:
-        def guard(
-            execute: Callable[[str, Any, bool, dict[str, Any]], Any],
-            statement: str,
-            params: Any,
-            many: bool,
-            context: dict[str, Any],
-        ) -> Any:
-            snippet = " ".join(str(statement).split())[:140]
-            raise AssertionError(
-                f"{label}: executed a query on replica alias {alias!r}; write, claim, and settlement paths "
-                f"must read from the primary connection ({snippet!r})"
-            )
-
-        return guard
-
-    original_db_for_read = router.db_for_read
-
-    def guarded_db_for_read(model: Any, **hints: Any) -> str:
-        chosen = original_db_for_read(model, **hints)
-        if chosen in aliases:
-            raise AssertionError(
-                f"{label}: router.db_for_read routed {model.__name__} to replica alias {chosen!r}; "
-                f"write, claim, and settlement paths must read from the primary connection"
-            )
-        return chosen
-
-    with ExitStack() as stack:
-        mp = stack.enter_context(pytest.MonkeyPatch.context())
-        mp.setattr(router, "db_for_read", guarded_db_for_read)
-        for alias in sorted(aliases):
-            if alias in connections:
-                stack.enter_context(connections[alias].execute_wrapper(make_wrapper(alias)))
+    unknown = aliases.difference(connections)
+    if unknown:
+        raise ObligationContractDesignError(f"unconfigured replica aliases: {sorted(unknown)}")
+    token = object()
+    with _replica_lock:
+        if not _replica_scopes:
+            with ExitStack() as installing:
+                _install_replica_hooks(installing)
+                _replica_hooks.enter_context(installing.pop_all())
+        _replica_scopes[token] = (aliases, label)
+    try:
         yield
+    finally:
+        with _replica_lock:
+            del _replica_scopes[token]
+            if not _replica_scopes:
+                _replica_hooks.close()
