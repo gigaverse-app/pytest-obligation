@@ -23,7 +23,12 @@ from pytest_obligation.interleavings.model import (
     InterleavingFailure,
     Operation,
 )
-from pytest_obligation.interleavings.testing.reference import evidence_reference, reference, retained_unknown_reference
+from pytest_obligation.interleavings.testing.reference import (
+    evidence_reference,
+    notification_publisher,
+    reference,
+    retained_unknown_reference,
+)
 
 
 def scenario(*, forget: bool = False) -> InFlightConvergence[int, str, str]:
@@ -971,3 +976,72 @@ def test_provider_failure_accounting_requires_a_fault_in_the_current_call(inject
     with pytest.raises(ValueError, match="not a provider error"):
         with provider.explained_failures(TimeoutError):
             raise ValueError("not a provider error")
+
+
+def test_append_only_mode_preserves_all_nonrepair_histories():
+    from pydantic import ValidationError
+
+    ordinary = scenario()
+    append_only = ordinary.model_copy(
+        update={
+            "late_write_repair": False,
+            "no_repair_because": "Append-only messages cannot overwrite newer accepted notifications.",
+        }
+    )
+    append_only.validate_definition()
+    assert {h.id for h in ordinary.histories()} - {h.id for h in append_only.histories()} == {
+        "IF.repair-fails-once/write"
+    }
+    assert not ({h.id for h in append_only.histories()} - {h.id for h in ordinary.histories()})
+    assert "repair fails once" in append_only.limitations()
+    with pytest.raises(ValidationError, match="missing domain reason"):
+        type(ordinary).model_validate({**ordinary.model_dump(), "late_write_repair": False})
+
+
+def test_append_only_publication_exercises_late_delivery_and_detects_missing_revisions():
+    publisher = InFlightConvergence(
+        name="notification-publication",
+        bind=notification_publisher,
+        intents=("A", "B", "C"),
+        seams=("write",),
+        independent=True,
+        no_transport_because="The provider records delivery directly in this control.",
+    )
+    repair = next(h for h in publisher.histories() if h.id == "IF.repair-fails-once/write")
+    with pytest.raises(AssertionError, match="did not reach the declared provider seam"):
+        publisher.run(repair)
+
+    append_only = publisher.model_copy(
+        update={"late_write_repair": False, "no_repair_because": "Accepted revisions coexist in the channel."}
+    )
+    for history in append_only.histories():
+        append_only.run(history)
+
+    loses_updates = append_only.model_copy(update={"bind": partial(notification_publisher, drop_updates=True)})
+    late = next(h for h in loses_updates.histories() if h.id == "IF.two-orders/write/late")
+    with pytest.raises(InterleavingFailure, match="convergence"):
+        loses_updates.run(late)
+
+
+@pytest.mark.parametrize("retirement", [False, True])
+def test_append_only_declaration_rejects_explicit_repairs(retirement):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="repair_seams"):
+        scenario().model_copy(
+            update={
+                "retirement": retirement,
+                "late_write_repair": False,
+                "repair_seams": ("refresh",),
+                "repair_triggers": {"refresh": "write"},
+                "no_repair_because": "Accepted revisions coexist in the channel.",
+            }
+        )
+
+
+@pytest.mark.parametrize("reason", ["   ", "TODO"])
+def test_append_only_declaration_requires_a_domain_explanation(reason):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="domain reason"):
+        scenario().model_copy(update={"late_write_repair": False, "no_repair_because": reason})
