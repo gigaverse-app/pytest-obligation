@@ -12,13 +12,11 @@ the fast path reaches the exact same observable state and invokes every
 declared extension hook the same number of times.
 """
 
-import functools
-import inspect
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from typing import Any, Generic, TypeVar
 
-from pytest_obligation.crash_histories import ExternalCall, _install, _same_seam
+from pytest_obligation.crash_histories import ExternalCall, _install_seam_hook, _require_distinct_seams
 from pytest_obligation.helpers import Binding, entered_binding
 from pytest_obligation.models import HarnessModel, ObligationContractDesignError
 
@@ -48,43 +46,7 @@ class FastPathParity(HarnessModel, Generic[HandleT, ObservationT]):
     def model_post_init(self, _context: Any) -> None:
         if any(not name.strip() for name in self.hooks):
             raise ObligationContractDesignError(f"{self.name}: FastPathParity hook names must be non-blank")
-        seen: list[tuple[str, ExternalCall]] = []
-        for hook_name, seam in self.hooks.items():
-            for earlier_name, earlier_seam in seen:
-                if _same_seam(seam, earlier_seam):
-                    raise ObligationContractDesignError(
-                        f"{self.name}: hooks {earlier_name!r} and {hook_name!r} wrap the same seam {seam}; "
-                        f"declare each seam once"
-                    )
-            seen.append((hook_name, seam))
-
-
-def _counting_seam(seam: ExternalCall, on_call: Callable[[], None]) -> object:
-    original = getattr(seam.owner, seam.attribute)
-    descriptor = inspect.getattr_static(seam.owner, seam.attribute)
-
-    def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
-        if inspect.iscoroutinefunction(fn):
-
-            @functools.wraps(fn)
-            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                on_call()
-                return await fn(*args, **kwargs)
-
-            return async_wrapper
-
-        @functools.wraps(fn)
-        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            on_call()
-            return fn(*args, **kwargs)
-
-        return sync_wrapper
-
-    if isinstance(seam.owner, type) and isinstance(descriptor, staticmethod):
-        return staticmethod(wrap(original))
-    if isinstance(seam.owner, type) and isinstance(descriptor, classmethod):
-        return classmethod(wrap(descriptor.__func__))
-    return wrap(original)
+        _require_distinct_seams(self.hooks.items(), context=f"{self.name}:")
 
 
 def _run_path(
@@ -103,7 +65,7 @@ def _run_path(
         before = parity.observe(handle)
         with ExitStack() as stack:
             for hook_name, seam in parity.hooks.items():
-                stack.callback(_install(seam.owner, seam.attribute, _counting_seam(seam, bump(hook_name))))
+                stack.callback(_install_seam_hook(seam, before=bump(hook_name)))
             path(handle)
         after = parity.observe(handle)
     return before, after, counts

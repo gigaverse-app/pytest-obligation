@@ -20,17 +20,15 @@ Two classes of concurrency bugs look completely healthy in single-connection tes
   so lost updates and stale-object hooks are caught deterministically.
 """
 
-import functools
-import inspect
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, Generic, TypeVar
+from typing import Generic, TypeVar
 
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
 
-from pytest_obligation.crash_histories import ExternalCall, _install
+from pytest_obligation.crash_histories import ExternalCall, _install_seam_hook
 from pytest_obligation.integrations.django.worker_connections import (
     database_worker_connection,
     end_stalled_worker_sessions,
@@ -172,8 +170,6 @@ def probe_concurrent_column_edit(
     assert on_call >= 1, "on_call must be at least 1"
     assert timeout > 0, "timeout must be positive"
 
-    original = getattr(seam.owner, seam.attribute)
-    descriptor = inspect.getattr_static(seam.owner, seam.attribute)
     calls = 0
     fired = 0
     edit_error: list[BaseException] = []
@@ -206,42 +202,14 @@ def probe_concurrent_column_edit(
             edit_error.append(error[0])
             raise error[0]
 
-    def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
-        if inspect.iscoroutinefunction(fn):
+    def on_after_call() -> None:
+        nonlocal calls, fired
+        calls += 1
+        if calls == on_call:
+            fired += 1
+            run_edit_on_second_connection()
 
-            @functools.wraps(fn)
-            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                nonlocal calls, fired
-                result = await fn(*args, **kwargs)
-                calls += 1
-                if calls == on_call:
-                    fired += 1
-                    run_edit_on_second_connection()
-                return result
-
-            return async_wrapper
-
-        @functools.wraps(fn)
-        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            nonlocal calls, fired
-            result = fn(*args, **kwargs)
-            calls += 1
-            if calls == on_call:
-                fired += 1
-                run_edit_on_second_connection()
-            return result
-
-        return sync_wrapper
-
-    replacement: object
-    if isinstance(seam.owner, type) and isinstance(descriptor, staticmethod):
-        replacement = staticmethod(wrap(original))
-    elif isinstance(seam.owner, type) and isinstance(descriptor, classmethod):
-        replacement = classmethod(wrap(descriptor.__func__))
-    else:
-        replacement = wrap(original)
-
-    restore = _install(seam.owner, seam.attribute, replacement)
+    restore = _install_seam_hook(seam, after=on_after_call)
     try:
         outcome = transition()
     finally:
