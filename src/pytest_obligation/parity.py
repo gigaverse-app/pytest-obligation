@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from typing import Any, Generic, TypeVar
 
-from pytest_obligation.crash_histories import ExternalCall, _install_seam_hook, _require_distinct_seams
+from pytest_obligation.crash_histories import ExternalCall, _require_distinct_seams, _seam_hook
 from pytest_obligation.helpers import Binding, entered_binding
 from pytest_obligation.models import HarnessModel, ObligationContractDesignError
 
@@ -65,7 +65,7 @@ def _run_path(
         before = parity.observe(handle)
         with ExitStack() as stack:
             for hook_name, seam in parity.hooks.items():
-                stack.callback(_install_seam_hook(seam, before=bump(hook_name)))
+                stack.enter_context(_seam_hook(seam, before=bump(hook_name)))
             path(handle)
         after = parity.observe(handle)
     return before, after, counts

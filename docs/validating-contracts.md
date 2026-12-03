@@ -18,6 +18,19 @@ success can hide a participant's false failure. A count can hide one missing
 effect and another duplicated effect. A table copied from today's observations
 is a regression baseline; it is not an independent specification of correctness.
 
+When designing a proof, try two executions with the same final counters. In
+one, the provider acts and classification then fails. In the other,
+classification fails and the provider acts afterward. Both have one call and
+one fault. Sampling the provider at the fault distinguishes the two. The same
+test design applies to ownership (a different worker calls the hook) and
+completion (the edit starts and then times out). Resolve expected values
+from the arranged inputs before running either execution.
+
+For a database ownership claim, exercise the database boundary directly.
+For example, after rolling back to a savepoint, another connection can lock
+a released row with `NOWAIT`. A generated history or a state-machine model
+can explore longer sequences once the replay checks that observation.
+
 ## Check the detector in both directions
 
 For generated contracts, declare an `ExtraProof` whose `run` is
