@@ -93,6 +93,14 @@ not substitutes for binding an application's runtime.
 
 ## Scope and outcome rules for handoff histories
 
+A recovered job can reach the expected final state even if the worker lost its
+receipt when it died. A `ProcessHistory` can also declare
+`expected_at_fault={"inside_projection": ("applied", 1)}` when its observer
+returns the durable receipt state and provider acceptance count. Use the same
+point name as the child worker. If the worker restarts internally, return the
+observation captured at the fault as the third item from `run`. Otherwise the
+parent observes the stopped worker before it invokes recovery.
+
 `HandoffHistory.arrange` may return a handle or a context manager yielding a
 handle. Its context stays open through fault injection, recovery and observation,
 including cleanup on failure. `transition(handle)` must be the real production

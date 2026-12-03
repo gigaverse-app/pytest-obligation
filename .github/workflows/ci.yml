@@ -45,9 +45,6 @@ jobs:
         with:
           enable-cache: true
           python-version: '3.14'
-      # The planner follows the Node tests' imports through Bun's module graph, as plan-work does.
-      - uses: oven-sh/setup-bun@v2
-        if: ${{ needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).contracts }}
       - name: Prove consumer routing and documentation checks
         if: ${{ needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).contracts }}
         # Resolve from the action pin above, so tests cannot silently use a different planner.
@@ -63,9 +60,6 @@ jobs:
           ci-esta check-workflow --workflow .github/workflows/ci.yml --lanes .github/test-lanes.json
       - name: Check local documentation links
         run: python scripts/ci/check_docs.py
-      - name: Test sticky publication controls
-        if: ${{ needs.select-tests.result != 'success' || fromJSON(needs.select-tests.outputs.lanes).contracts }}
-        run: node --test report/publish.test.cjs publish/publish.test.cjs preview/preview.test.cjs
 
   quint:
     needs: select-tests
@@ -630,7 +624,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Prove publisher isolation with the real container
-        run: node --test publish/sandbox.test.cjs
+        run: python scripts/ci/check_publisher_container.py
       - name: check passes on a project whose every handoff is accounted for
         uses: ./check
         with:

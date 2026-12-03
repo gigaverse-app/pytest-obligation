@@ -4,7 +4,7 @@ Pull requests plan lanes with [CI-esta](https://github.com/gigaverse-app/ci-esta
 `plan-work`. The lanes are the names the jobs' conditions read, and a change selects
 a lane through what its jobs run: pytest-selective's Python import graph, the files
 tests declare they read (shared `.gv-dependencies.yaml` conventions,
-`# gv:test-dependency:` comments and exceptional per-reader sidecars), the Node tests' module graph, the files the wheel
+`# gv:test-dependency:` comments and exceptional per-reader sidecars), the publisher tests' declared CommonJS inputs, the files the wheel
 contains, and the scripts and local actions each job executes.
 [test-lanes.json](../.github/test-lanes.json) extends that with only what the graphs
 cannot see. Once a lane is affected, CI runs its complete suite and existing evidence
@@ -34,7 +34,7 @@ their readers.
 | Published `test` action | Example action lane |
 | Lock files, project/pytest configuration, `.python-version`, the planner job or the lane file | All lanes |
 | A job in `ci.yml` | The lanes that job runs; a comment changes nothing |
-| Publisher container requirements (`publish/requirements.txt`) | Action and contract lanes |
+| Publisher container requirements (`publish/requirements.txt`) | Action lane |
 | Ordinary main push | Affected lanes, including zero runtime tests for unrelated prose |
 | Manual dispatch, rerun, `test:full` label, or missing history/planning proof | All lanes |
 
@@ -76,8 +76,10 @@ local dependencies. Do not replace these boundaries with a blanket `docs/**`,
 ## Regression checks
 
 `ci-contracts` installs the CI-esta revision the workflow's `plan-work` action
-uses, resolved by `scripts/ci/selector_requirement.py`, and Bun for the Node tests'
-module graph, as `plan-work` has. It creates
+uses, resolved by `scripts/ci/selector_requirement.py`. The two Python entry points
+invoke Node's test runner. Their declarations cover every tracked CommonJS file,
+so a new helper also selects both publisher checks. Only the Docker check declares
+the image inputs. The routing suite creates
 real Git snapshots of this repository and verifies README/guide changes, a
 documentation-only commit (including `documentation/requirements.txt`) that
 selects no lane, package-distribution inputs, demo inputs, validator consumers, action consumers, Python changes, test deletion,
