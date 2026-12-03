@@ -347,7 +347,10 @@ class InFlightConvergence(Scenario, Generic[HandleT, ValueT, ObservationT]):
     )
     late_write_repair: bool = Field(
         default=True,
-        description="Late completion can overwrite provider state; false for append-only notifications.",
+        description=(
+            "Set false when late delivery only appends a notification and cannot require repair. "
+            "For mixed providers, keep true and list the actual repair_seams."
+        ),
     )
     no_repair_because: str = Field(
         default="", description="Domain reason late-write or retirement repair does not apply."
@@ -393,6 +396,9 @@ class InFlightConvergence(Scenario, Generic[HandleT, ValueT, ObservationT]):
         return result
 
     def validate_definition(self) -> None:
+        if not self.late_write_repair:
+            assert not self.repair_seams, "late_write_repair=False conflicts with explicit repair_seams"
+            assert is_real_reason(self.no_repair_because), "missing domain reason for omitting late-write repair"
         if self.unbounded_repair_because:
             assert is_real_reason(self.unbounded_repair_because), (
                 "unbounded repair requires its provider evidence boundary"

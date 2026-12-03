@@ -179,7 +179,7 @@ def in_flight_histories(
                 ],
             )
 
-    for seam in (repair_seams or (() if retirement else seams)) if late_write_repair else ():
+    for seam in repair_seams or (seams if late_write_repair and not retirement else ()):
         # Exercise repair after the old accepted call overwrites the newer
         # authority. Arming before retirement tests command rejection instead:
         # a synchronous retire may correctly roll back and raise to its caller.
