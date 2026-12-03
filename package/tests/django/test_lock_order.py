@@ -588,3 +588,20 @@ def test_lock_ledger_accepts_composed_statements_and_the_suppression_probe(two_t
             cursor.execute(sql.SQL("UPDATE {} SET id=id").format(sql.Identifier("lock_order_a")))
         assert hits() > 0
     assert [seq.tables for seq in report.sequences] == [("lock_order_b", "lock_order_a")]
+
+
+@pytest.mark.parametrize(
+    ("create", "rollback"),
+    [
+        ('SAVEPOINT"Case"', 'ROLLBACK TO"Case"'),
+        ("SAVEPOINT " + "x" * 63 + "a", "ROLLBACK TO " + "x" * 63 + "b"),
+        ('SAVEPOINT "' + "x" * 62 + 'é"', 'ROLLBACK TO "' + "x" * 62 + 'ø"'),
+    ],
+)
+def test_equivalent_savepoint_spellings_preserve_earlier_locks(two_tables, create, rollback):
+    with record_lock_order("nested") as report, transaction.atomic(), connection.cursor() as cursor:
+        _lock("lock_order_a")
+        cursor.execute(create)
+        cursor.execute(rollback)
+        _lock("lock_order_b")
+    assert [seq.tables for seq in report.sequences] == [("lock_order_a", "lock_order_b")]
