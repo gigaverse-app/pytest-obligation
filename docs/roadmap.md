@@ -8,12 +8,12 @@ Every item keeps the package's core rule: **a green result must never hide a rea
 
 ## Track 1: Soundness & Coverage Blind Spots
 
-### 1.1 Cross-xdist `LOCK_ORDER_LEDGER` and `pg_locks` observation
+### 1.1 Cross-worker lock order and targeted database contention tests
 - **Gap**: [`LOCK_ORDER_LEDGER`](../package/src/pytest_obligation/integrations/django/lock_order.py) is process-local. Under `pytest -n auto`, opposing lock orders executed on different xdist workers are never compared. Regex SQL classification also misses `FOR SHARE`/`FOR KEY SHARE`, implicit foreign-key parent locks, `LOCK TABLE`, unquoted raw SQL, and row locks acquired inside triggers or database functions.
 - **Direction**:
   - Persist recorded `LockSequence` entries through pytest/xdist worker output (matching how [`pytest_plugin.py`](../package/src/pytest_obligation/pytest_plugin.py) merges profile and history evidence) and validate the global lock-order graph once in `pytest_sessionfinish`.
-  - Add an opt-in PostgreSQL `pg_locks` snapshot mode for active transactions so triggers, functions, raw SQL, `LOCK TABLE`, and FK-induced parent locks are observed directly from the server rather than inferred from SQL text.
-- **Verification**: Real multi-worker xdist test catching opposing lock orders split across workers, plus PostgreSQL tests catching trigger/FK-induced lock inversions.
+  - For a known trigger or foreign-key path, coordinate two PostgreSQL sessions and test whether a specific row lock blocks the contender. Capture the blocking PID and lock snapshot for diagnosis. PostgreSQL normally stores row locks on disk, and a snapshot after a statement cannot establish the acquisition order inside it. [PostgreSQL lock visibility](https://www.postgresql.org/docs/18/view-pg-locks.html)
+- **Verification**: Real multi-worker xdist test catching opposing lock orders split across workers, and a separate two-session test that distinguishes opposite acquisition orders on a named trigger or foreign-key path.
 
 ### 1.2 Multi-connection and multi-thread commit visibility
 - **Gap**: [`django_worker_killer`](../package/src/pytest_obligation/integrations/django/commits.py) and [`interrupt_after_statement`](../package/src/pytest_obligation/integrations/django/admission.py) only instrument `connections["default"]` on the calling thread. Commits on secondary database aliases, worker threads, or async pools are neither counted nor interrupted.
@@ -117,5 +117,5 @@ As documented in [What a green result means](../package/docs/what-a-green-result
 
 1. **Track 2 (Speed & CI Critical Path)** — Immediate multiplier on every subsequent PR (`8m → 2–3m` feedback loop).
 2. **Track 3.1 (Commit provenance in `HistoriesDiverged`)** — Small surface area, high daily debugging payoff.
-3. **Track 1.1 & 1.2 (Cross-xdist lock order + `pg_locks`, multi-connection commit visibility)** — Closes the two highest-risk silent false negatives in real Django/PostgreSQL suites.
+3. **Track 1.1 & 1.2 (Cross-xdist lock order and targeted contention tests, multi-connection commit visibility)** — Closes the two highest-risk silent false negatives in real Django/PostgreSQL suites.
 4. **Track 1.3–1.5, 3.2–3.3, and Track 4** — Incremental hardening, ergonomics, and new profile coverage.
