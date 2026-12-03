@@ -305,7 +305,6 @@ def worker_history(
             raise AssertionError(f"{name}: {fault!r} happened after its observation window")
         return handle, 0
 
-
     def recover(handle: HandleT) -> None:
         # REAL PRODUCTION: the worker starting again, then running until the work is settled.
         with tempfile.TemporaryDirectory() as scratch:
