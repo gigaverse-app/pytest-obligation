@@ -107,6 +107,10 @@ from pytest_obligation.host import (
     current_host,
     hosted,
 )
+from pytest_obligation.parity import (
+    FastPathParity,
+    assert_fast_path_parity,
+)
 from pytest_obligation.profiles.acknowledged_effects import (
     ACKNOWLEDGED_EFFECT_PROOFS,
     AcknowledgedEffect,
@@ -128,7 +132,10 @@ from pytest_obligation.profiles.bounded_ownership import (
 from pytest_obligation.profiles.crash_ambiguity import (
     AMBIGUITY_PROOFS,
     AmbiguityAware,
+    AmbiguityFault,
     assert_ambiguity_contract,
+    assert_clean_refusal_before_provider_call_stays_retryable,
+    assert_post_call_validation_failure_leaves_ambiguity,
 )
 from pytest_obligation.profiles.durable_retention import (
     RETENTION_PROOFS,
@@ -156,6 +163,7 @@ from pytest_obligation.profiles.fact_derived_obligations import (
 from pytest_obligation.profiles.gated_execution import (
     ELIGIBILITY_PROOFS,
     ExecutionGate,
+    assert_empty_eligibility_selections_return_empty,
 )
 from pytest_obligation.profiles.harmless_replay import (
     REPLAY_SAFETY_PROOFS,
@@ -259,10 +267,16 @@ __all__ = [
     "FENCED_OWNERSHIP_PROOFS",
     "FencedOwnership",
     "assert_fenced_ownership_contract",
+    # Fast-path parity.
+    "FastPathParity",
+    "assert_fast_path_parity",
     # Profile C: crash ambiguity.
     "AMBIGUITY_PROOFS",
     "AmbiguityAware",
+    "AmbiguityFault",
     "assert_ambiguity_contract",
+    "assert_clean_refusal_before_provider_call_stays_retryable",
+    "assert_post_call_validation_failure_leaves_ambiguity",
     # Profile D: durable retention.
     "RETENTION_PROOFS",
     "Retention",
@@ -279,6 +293,7 @@ __all__ = [
     # Execution eligibility: blocked work stays owed and is neither run early nor forgotten.
     "ELIGIBILITY_PROOFS",
     "ExecutionGate",
+    "assert_empty_eligibility_selections_return_empty",
     # Profile F: fact-derived obligations.
     "STATE_DERIVED_PROOFS",
     "FixedEffectDerived",

@@ -31,7 +31,7 @@ answers them for a ``due_work`` binding that returns a Django ``QuerySet``:
 """
 
 import json
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from typing import Any
 from unittest import mock
 
@@ -289,3 +289,26 @@ def selection_built_by(tick: Callable[[], object], model: type[Model]) -> QueryS
         tick()
     assert captured, f"the tick evaluated no {model.__name__} query, so there is no selection to observe"
     return captured[0]
+
+
+def assert_empty_queryset_is_handled(
+    name: str,
+    build_selection: Callable[[QuerySet[Any]], Iterable[Any]],
+    model: type[Model],
+) -> None:
+    """
+    Passing ``model.objects.none()`` (whose compiler raises ``EmptyResultSet``) returns empty cleanly.
+
+    Catches custom SQL/CTE builders that compile an incoming Django QuerySet
+    without handling ``django.core.exceptions.EmptyResultSet`` or that drop an
+    empty filter and return rows from the table instead.
+    """
+    empty: QuerySet[Any] = model._default_manager.none()
+    try:
+        items = list(build_selection(empty))
+    except Exception as error:
+        raise AssertionError(
+            f"{name}: passing {model.__name__}.objects.none() raised {type(error).__name__}: {error}. "
+            f"Selection and claim builders must handle EmptyResultSet cleanly and return empty"
+        ) from error
+    assert not items, f"{name}: passing {model.__name__}.objects.none() returned {items!r} instead of empty"

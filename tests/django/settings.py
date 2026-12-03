@@ -5,7 +5,7 @@ import os
 SECRET_KEY = "due-work-harness-tests"
 USE_TZ = True
 INSTALLED_APPS = ["django.contrib.contenttypes"]
-DATABASES = {
+DATABASES: dict[str, dict[str, object]] = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": os.environ.get("PGDATABASE", "pytest_obligation"),
@@ -15,4 +15,5 @@ DATABASES = {
         "PORT": os.environ.get("PGPORT", "5432"),
     }
 }
+DATABASES["replica"] = {**DATABASES["default"], "TEST": {"MIRROR": "default"}}
 CELERY_BEAT_SCHEDULE: dict[str, dict[str, object]] = {}

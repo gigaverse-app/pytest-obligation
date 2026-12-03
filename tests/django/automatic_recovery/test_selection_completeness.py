@@ -127,20 +127,23 @@ def _tick(selection: Callable[[], QuerySet[Any]], dispatched: list[int]) -> Call
 def test_a_tick_walking_a_narrower_query_than_the_selection_fails(
     walks: Callable[[], QuerySet[Any]], fails: bool
 ) -> None:
+    from pytest_obligation.integrations.celery import held_publications
+
     dispatched: list[int] = []
 
     @contextmanager
     def enter() -> Iterator[CompletenessBinding]:
-        yield CompletenessBinding(
-            name="reference batches",
-            selection=items_awaiting_dispatch,
-            make_owed=make_ready_item,
-            execute=schedule_batch,
-            identity_of=batch_of,
-            dispatched_ids=lambda: list(dispatched),
-            run_tick=_tick(walks, dispatched),
-            state_fields=("state", "batch__status"),
-        )
+        with held_publications():
+            yield CompletenessBinding(
+                name="reference batches",
+                selection=items_awaiting_dispatch,
+                make_owed=make_ready_item,
+                execute=schedule_batch,
+                identity_of=batch_of,
+                dispatched_ids=lambda: list(dispatched),
+                run_tick=_tick(walks, dispatched),
+                state_fields=("state", "batch__status"),
+            )
 
     if not fails:
         assert_selection_is_complete(enter)

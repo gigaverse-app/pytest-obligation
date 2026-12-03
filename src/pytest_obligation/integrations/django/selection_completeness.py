@@ -598,6 +598,10 @@ def _new_rows_deleted(model: type[Model], *, commits: bool) -> Iterator[None]:
         model._base_manager.exclude(pk__in=before).delete()
 
 
+#: The declaration already resolved once for the active ``assert_selection_is_complete`` run.
+_ACTIVE_DECLARATION: ContextVar[_Declaration | None] = ContextVar("selection_completeness_declaration", default=None)
+
+
 def _run_one(
     enter: Callable[[], AbstractContextManager[CompletenessBinding]],
     assignment: Assignment,
@@ -606,7 +610,7 @@ def _run_one(
     commits: bool,
 ) -> str:
     with _example(commits=commits), enter() as binding:
-        declaration = _declaration(binding)
+        declaration = _ACTIVE_DECLARATION.get() or _declaration(binding)
         with _new_rows_deleted(declaration.model, commits=commits):
             return _run_declared(binding, declaration, assignment, gaps)
 
@@ -683,7 +687,11 @@ def assert_selection_is_complete(
     search = given(_assignments(declaration))(check)
     for assignment in reversed(fixed):
         search = example(assignment)(search)
-    budget(search)()
+    token = _ACTIVE_DECLARATION.set(declaration)
+    try:
+        budget(search)()
+    finally:
+        _ACTIVE_DECLARATION.reset(token)
     assert verdicts.get("skipped", 0) + verdicts.get("excluded", 0) > 0 or not declaration.paths, (
         f"{name}: no drawn row was skipped by the selection ({verdicts}), so the missed-branch half measured "
         f"nothing; the declared states cannot leave the selection"

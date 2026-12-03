@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from django.db import connection, transaction
+from django.db import IntegrityError, connection, transaction
 from django.test.utils import CaptureQueriesContext
 
 from pytest_obligation.integrations._internal.postgres_sql import bare_identifiers
@@ -400,3 +400,138 @@ def test_documented_blind_spots_classify_as_the_docstring_says(sql: str, classif
 )
 def test_bare_identifiers_leaves_only_names_a_word_pattern_can_read(expression: str, bare: str) -> None:
     assert bare_identifiers(expression).startswith(bare)
+
+
+def test_multi_table_cte_records_its_tables_without_inferring_executor_order(two_tables: None) -> None:
+    with record_lock_order("autocommit cte a->b") as forward, connection.cursor() as cursor:
+        cursor.execute(
+            'WITH locked_a AS (SELECT id FROM "lock_order_a" WHERE id = 1 FOR UPDATE), '
+            'updated_b AS (UPDATE "lock_order_b" SET id = 1 WHERE id IN (SELECT id FROM locked_a) RETURNING id) '
+            "SELECT id FROM updated_b"
+        )
+    with record_lock_order("autocommit cte b->a") as reverse, connection.cursor() as cursor:
+        cursor.execute(
+            'WITH locked_b AS (SELECT id FROM "lock_order_b" WHERE id = 1 FOR UPDATE), '
+            'updated_a AS (UPDATE "lock_order_a" SET id = 1 WHERE id IN (SELECT id FROM locked_b) RETURNING id) '
+            "SELECT id FROM updated_a"
+        )
+    assert [item.tables for item in forward.sequences] == [("lock_order_a", "lock_order_b")]
+    assert [item.tables for item in reverse.sequences] == [("lock_order_b", "lock_order_a")]
+    assert forward.sequences[0].unordered_groups == (frozenset({"lock_order_a", "lock_order_b"}),)
+    assert_consistent_lock_order([*forward.sequences, *reverse.sequences])
+
+
+def test_autocommit_join_respects_skip_locked(two_tables: None) -> None:
+    with record_lock_order("autocommit join") as recorder, connection.cursor() as cursor:
+        cursor.execute(
+            'SELECT "lock_order_a".id FROM "lock_order_a" '
+            'INNER JOIN "lock_order_b" ON ("lock_order_a".id = "lock_order_b".id) '
+            'FOR UPDATE OF "lock_order_a" SKIP LOCKED'
+        )
+        # Single table in FOR UPDATE OF: no multi-table sequence.
+        assert recorder.sequences == []
+        cursor.execute(
+            'SELECT "lock_order_a".id FROM "lock_order_a" '
+            'INNER JOIN "lock_order_b" ON ("lock_order_a".id = "lock_order_b".id) '
+            "FOR UPDATE SKIP LOCKED"
+        )
+    assert [(item.tables, item.without_waiting) for item in recorder.sequences] == [
+        (("lock_order_a", "lock_order_b"), frozenset({"lock_order_a", "lock_order_b"}))
+    ]
+
+
+def test_set_autocommit_false_transactions_are_recorded(two_tables: None) -> None:
+    with record_lock_order("manual autocommit") as recorder:
+        transaction.set_autocommit(False)
+        try:
+            _lock("lock_order_a")
+            _lock("lock_order_b")
+            transaction.commit()
+            _lock("lock_order_b")
+            _lock("lock_order_a")
+            transaction.rollback()
+        finally:
+            transaction.set_autocommit(True)
+    assert [item.tables for item in recorder.sequences] == [
+        ("lock_order_a", "lock_order_b"),
+        ("lock_order_b", "lock_order_a"),
+    ]
+    with pytest.raises(AssertionError, match="deadlock"):
+        assert_consistent_lock_order(recorder.sequences)
+
+
+def test_raw_begin_commit_transactions_are_recorded_across_savepoints(two_tables: None) -> None:
+    with record_lock_order("raw sql tx") as recorder, connection.cursor() as cursor:
+        cursor.execute("BEGIN")
+        try:
+            cursor.execute('SELECT id FROM "lock_order_a" WHERE id = 1 FOR UPDATE')
+            cursor.execute("SAVEPOINT sp1")
+            cursor.execute("ROLLBACK TO SAVEPOINT sp1")
+            cursor.execute('SELECT id FROM "lock_order_b" WHERE id = 1 FOR UPDATE')
+            cursor.execute("COMMIT")
+        except Exception:
+            cursor.execute("ROLLBACK")
+            raise
+        cursor.execute("BEGIN")
+        try:
+            cursor.execute('SELECT id FROM "lock_order_b" WHERE id = 1 FOR UPDATE')
+            cursor.execute('SELECT id FROM "lock_order_a" WHERE id = 1 FOR UPDATE')
+            cursor.execute("ROLLBACK")
+        except Exception:
+            cursor.execute("ROLLBACK")
+            raise
+    assert [item.tables for item in recorder.sequences] == [
+        ("lock_order_a", "lock_order_b"),
+        ("lock_order_b", "lock_order_a"),
+    ]
+    with pytest.raises(AssertionError, match="deadlock"):
+        assert_consistent_lock_order(recorder.sequences)
+
+
+def test_atomic_savepoint_in_manual_transaction_preserves_predecessors(two_tables: None) -> None:
+    with record_lock_order("manual") as recorder:
+        transaction.set_autocommit(False)
+        try:
+            with transaction.atomic():
+                _lock("lock_order_a")
+            _lock("lock_order_b")
+            transaction.commit()
+        finally:
+            transaction.set_autocommit(True)
+    assert [item.tables for item in recorder.sequences] == [("lock_order_a", "lock_order_b")]
+
+
+def test_independent_ctes_cannot_establish_an_order_between_their_targets(two_tables: None) -> None:
+    with record_lock_order("siblings") as recorder, connection.cursor() as cursor:
+        cursor.execute('WITH a AS (UPDATE "lock_order_a" SET id=1), b AS (UPDATE "lock_order_b" SET id=1) SELECT 1')
+    assert_consistent_lock_order(
+        [*recorder.sequences, LockSequence(label="other", tables=("lock_order_b", "lock_order_a"))]
+    )
+
+
+def test_a_failed_commit_does_not_merge_locks_into_the_next_transaction(two_tables: None) -> None:
+    # A deferred constraint error aborts and ends the transaction at COMMIT time.
+    # Its recorded locks must be flushed even though commit() raised.
+    with connection.cursor() as cursor:
+        cursor.execute(
+            'CREATE TABLE "lock_order_deferred" (id integer PRIMARY KEY, '
+            'parent_id integer REFERENCES "lock_order_a"(id) DEFERRABLE INITIALLY DEFERRED)'
+        )
+    try:
+        with record_lock_order("deferred") as recorder:
+            transaction.set_autocommit(False)
+            try:
+                _lock("lock_order_a")
+                with connection.cursor() as cursor:
+                    cursor.execute('INSERT INTO "lock_order_deferred" VALUES (1, 999)')
+                with pytest.raises(IntegrityError):
+                    transaction.commit()
+                # PostgreSQL already ended the aborted transaction; the next statement starts a new one.
+                _lock("lock_order_b")
+                transaction.commit()
+            finally:
+                transaction.set_autocommit(True)
+        assert recorder.sequences == []
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute('DROP TABLE "lock_order_deferred"')

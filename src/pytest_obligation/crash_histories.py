@@ -109,8 +109,9 @@ What these histories do not claim:
 """
 
 import concurrent.futures
+import functools
 import traceback
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from inspect import getattr_static, isasyncgen, isawaitable, iscoroutine, iscoroutinefunction, isgenerator
 from typing import Any, NamedTuple, Protocol, TypeAlias, TypeVar, runtime_checkable
@@ -224,16 +225,35 @@ class HandoffHistory(ExpectedOutcome[HandleT, ObservationT]):
     recovery_ticks: tuple[Callable[[], object], ...] = ()
     #: Optional: what the histories leave, checked in the same run as the verdict.
     findings: Findings | None = None
+    #: Optional: independent expectations for the midway observation (before recovery)
+    #: at named fault histories (e.g. ``"worker died after commit 1"``). Every named
+    #: history must actually run, so fusing commits cannot silently drop a boundary.
+    expected_at_fault: dict[str, Any] = {}
+    #: Optional: minimum number of commits the transition must perform, preventing
+    #: commit fusion from silently deleting an intermediate crash boundary.
+    min_commits: int | None = None
 
     def model_post_init(self, _context: Any) -> None:
-        for index, call in enumerate(self.external_calls):
-            for other in self.external_calls[:index]:
-                if _same_seam(call, other):
-                    # Wrapped twice, every call would be counted twice and the deaths misplaced.
-                    raise ObligationContractDesignError(
-                        f"handoff {self.name!r} declares the external call {call} twice (also as {other}); "
-                        f"declare each seam once"
-                    )
+        if self.min_commits is not None and self.min_commits < 1:
+            raise ObligationContractDesignError(
+                f"handoff {self.name!r} min_commits must be at least 1, got {self.min_commits!r}"
+            )
+        # Wrapped twice, every call would be counted twice and the deaths misplaced.
+        _require_distinct_seams(((None, call) for call in self.external_calls), context=f"handoff {self.name!r}")
+
+
+def _require_distinct_seams(seams: Iterable[tuple[str | None, ExternalCall]], *, context: str) -> None:
+    """Refuse duplicate or overlapping ExternalCall seams so each call is wrapped once."""
+    seen: list[tuple[str | None, ExternalCall]] = []
+    for label, call in seams:
+        for earlier_label, earlier_call in seen:
+            if _same_seam(call, earlier_call):
+                if label is not None and earlier_label is not None:
+                    detail = f"hooks {earlier_label!r} and {label!r} wrap the same seam {call}"
+                else:
+                    detail = f"declares the external call {call} twice (also as {earlier_call})"
+                raise ObligationContractDesignError(f"{context} {detail}; declare each seam once")
+        seen.append((label, call))
 
 
 def _same_seam(first: ExternalCall, second: ExternalCall) -> bool:
@@ -530,16 +550,57 @@ def _refuse_a_deferred_result(call: ExternalCall, result: object, worker: _Worke
     raise worker.refused
 
 
-def _patched_seam(call: ExternalCall, worker: _Worker) -> object:
-    """The replacement for one seam, keeping the binding Python gave the original."""
+def _wrap_seam(call: ExternalCall, wrap: Callable[[Callable[..., Any]], Callable[..., Any]]) -> object:
+    """Wrap one seam's callable with ``wrap``, keeping the binding Python gave the original."""
     original = getattr(call.owner, call.attribute)
     descriptor = getattr_static(call.owner, call.attribute)
     if isinstance(call.owner, type) and isinstance(descriptor, staticmethod):
-        return staticmethod(_external_call_wrapper(call, original, worker))
+        return staticmethod(wrap(original))
     if isinstance(call.owner, type) and isinstance(descriptor, classmethod):
         # The unbound function receives the class as its first argument, as the classmethod passes it.
-        return classmethod(_external_call_wrapper(call, descriptor.__func__, worker))
-    return _external_call_wrapper(call, original, worker)
+        return classmethod(wrap(descriptor.__func__))
+    return wrap(original)
+
+
+def _install_seam_hook(
+    call: ExternalCall,
+    *,
+    before: Callable[[], None] | None = None,
+    after: Callable[[], None] | None = None,
+) -> Callable[[], None]:
+    """Install a sync/async wrapper invoking ``before``/``after`` hooks around ``call``, returning restore."""
+
+    def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+        if iscoroutinefunction(fn):
+
+            @functools.wraps(fn)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                if before is not None:
+                    before()
+                result = await fn(*args, **kwargs)
+                if after is not None:
+                    after()
+                return result
+
+            return async_wrapper
+
+        @functools.wraps(fn)
+        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+            if before is not None:
+                before()
+            result = fn(*args, **kwargs)
+            if after is not None:
+                after()
+            return result
+
+        return sync_wrapper
+
+    return _install(call.owner, call.attribute, _wrap_seam(call, wrap))
+
+
+def _patched_seam(call: ExternalCall, worker: _Worker) -> object:
+    """The replacement for one seam, keeping the binding Python gave the original."""
+    return _wrap_seam(call, lambda fn: _external_call_wrapper(call, fn, worker))
 
 
 @contextmanager
@@ -631,6 +692,15 @@ def _run(
                 midway = history.observe(handle)
             else:
                 midway = history.observe(handle)
+            if label in history.expected_at_fault:
+                raw_expected = history.expected_at_fault[label]
+                expected_midway = raw_expected(handle) if callable(raw_expected) else raw_expected
+                assert_expected_outcome(
+                    f"{delivery.name}: handoff {history.name!r} — {label} before recovery",
+                    expected_midway,
+                    midway,
+                )
+            if not lose:
                 session.deliver()
             if history.recovery_ticks:
                 if not isinstance(session, RecoveryDeliverySession):
@@ -826,6 +896,12 @@ def crash_histories(delivery: Delivery, history: HandoffHistory[Any, Any]) -> li
         f"{delivery.name}: handoff {history.name!r} committed nothing the host's worker killer saw, so there is "
         f"no boundary to crash after. Bind a transition that commits on the connection the killer watches"
     )
+    if history.min_commits is not None:
+        assert counted.commits >= history.min_commits, (
+            f"{delivery.name}: handoff {history.name!r} committed {counted.commits} time(s), "
+            f"fewer than its declared min_commits={history.min_commits}. Fusing or skipping commits "
+            f"removed a required crash boundary"
+        )
     # An exercised seam cannot vouch for an unrelated, stale declaration.
     unused = [str(call) for index, call in enumerate(history.external_calls) if index not in counted.exercised]
     assert not unused, (
@@ -856,6 +932,14 @@ def crash_histories(delivery: Delivery, history: HandoffHistory[Any, Any]) -> li
                 f"histories are not reproducible"
             )
             runs.append(failed)
+    if history.expected_at_fault:
+        ran_labels = {run.label for run in runs}
+        missing = sorted(set(history.expected_at_fault) - ran_labels)
+        assert not missing, (
+            f"{delivery.name}: handoff {history.name!r} declares expected_at_fault for histories that "
+            f"never ran: {missing} (ran: {sorted(ran_labels)}). Fusing commits or dropping a seam "
+            f"removed a checked fault boundary"
+        )
     return runs
 
 
