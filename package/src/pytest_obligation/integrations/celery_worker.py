@@ -262,7 +262,7 @@ def worker_history(
             time.sleep(quiet)
 
     def run(fault: str | None) -> tuple[HandleT, int] | tuple[HandleT, int, ObservationT]:
-        at_fault: ObservationT | None = None
+        sampled: tuple[HandleT, int, ObservationT] | None = None
         with tempfile.TemporaryDirectory() as scratch:
             marker = Path(scratch) / "fault"
             ready = Path(scratch) / "ready"
@@ -286,7 +286,8 @@ def worker_history(
                             what=f"{name}: the task did not settle",
                             poll=0.01,
                         )
-                        at_fault = observe(handle) if fault_happened(marker) else None
+                        if fault_happened(marker):
+                            sampled = (handle, 1, observe(handle))
                     elif settled is None:
                         # An idle worker proves nothing until the task has run: the broker can hand a message
                         # to the worker before the worker's own state shows it.
@@ -298,12 +299,12 @@ def worker_history(
                         )
                     wait_until_settled(handle, process, ready, f"{name}: the task did not settle")
             happened = fault_happened(marker)
-        if fault is None:
-            return handle, 0
-        if at_fault is None:
-            # The fault never happened: the run reports status 0 and is caught as never interrupted.
-            return handle, int(happened)
-        return handle, int(happened), at_fault
+        if sampled is not None:
+            return sampled
+        if fault is not None and happened:
+            raise AssertionError(f"{name}: {fault!r} happened after its observation window")
+        return handle, 0
+
 
     def recover(handle: HandleT) -> None:
         # REAL PRODUCTION: the worker starting again, then running until the work is settled.

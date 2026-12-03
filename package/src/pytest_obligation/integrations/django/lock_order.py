@@ -100,9 +100,10 @@ _CTE_HEAD = re.compile(
     r"\s*(?:\"[^\"]+\"|\w+)\s*(?:\([^)]*\)\s*)?AS\s+(?:NOT\s+)?(?:MATERIALIZED\s+)?\(", re.IGNORECASE
 )
 _CTE_SEPARATOR = re.compile(r"\s*,")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _SAVEPOINT = re.compile(
     r"(SAVEPOINT|RELEASE(?:\s+SAVEPOINT)?|ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO(?:\s+SAVEPOINT)?)"
-    r'\s+("(?:""|[^"])+"|[\w$]+)',
+    r'\b\s*("(?:""|[^"])+"|[\w$]+)',
     re.IGNORECASE,
 )
 
@@ -278,7 +279,10 @@ class LockOrderRecorder(MutableHarnessModel):
         self._savepoints.clear()
 
     def _savepoint(self, command: str, identifier: str) -> None:
-        name = identifier[1:-1].replace('""', '"') if identifier.startswith('"') else identifier.lower()
+        name = identifier[1:-1].replace('""', '"') if identifier.startswith('"') else identifier.translate(_ASCII_LOWER)
+        # PostgreSQL clips identifiers at its byte limit on a character boundary.
+        limit = connections[self.using].ops.max_name_length()
+        name = name.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
         if command == "SAVEPOINT":
             self._savepoints.append((name, len(self._held)))
             return
