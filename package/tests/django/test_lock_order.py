@@ -535,3 +535,44 @@ def test_a_failed_commit_does_not_merge_locks_into_the_next_transaction(two_tabl
     finally:
         with connection.cursor() as cursor:
             cursor.execute('DROP TABLE "lock_order_deferred"')
+
+
+@pytest.mark.parametrize("release", [False, True], ids=["rollback", "release"])
+def test_savepoint_decides_whether_first_lock_survives(two_tables, release):
+    with record_lock_order("nested") as report, transaction.atomic(), connection.cursor() as cursor:
+        cursor.execute('SAVEPOINT "Case Sensitive"')
+        _lock("lock_order_a")
+        cursor.execute('RELEASE "Case Sensitive"' if release else 'ROLLBACK TO "Case Sensitive"')
+        _lock("lock_order_b")
+        _lock("lock_order_a")
+    forward = LockSequence(label="ordinary", tables=("lock_order_a", "lock_order_b"))
+    if release:
+        assert_consistent_lock_order([forward, *report.sequences])
+    else:
+        with pytest.raises(AssertionError, match="deadlock"):
+            assert_consistent_lock_order([forward, *report.sequences])
+
+
+def test_rollback_keeps_edges_witnessed_before_release_and_restores_outer_locks(two_tables):
+    with record_lock_order("outer") as report, transaction.atomic(), connection.cursor() as cursor:
+        _lock("lock_order_a")
+        cursor.execute("SAVEPOINT s")
+        _lock("lock_order_b")
+        cursor.execute("SAVEPOINT s")  # Shadows the first name.
+        cursor.execute("RELEASE s")
+        cursor.execute("ROLLBACK TO s")
+        cursor.execute("ROLLBACK TO s")  # Target still exists.
+    assert [seq.tables for seq in report.sequences] == [("lock_order_a", "lock_order_b")]
+
+
+def test_lock_ledger_accepts_composed_statements_and_the_suppression_probe(two_tables):
+    from django.db.backends.postgresql.psycopg_any import sql
+
+    from pytest_obligation.integrations.django.database_faults import suppress_updates_with_trigger
+
+    with record_lock_order("composed") as report, suppress_updates_with_trigger("lock_order_a") as hits:
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute(sql.SQL("SELECT id FROM {} FOR UPDATE").format(sql.Identifier("lock_order_b")))
+            cursor.execute(sql.SQL("UPDATE {} SET id=id").format(sql.Identifier("lock_order_a")))
+        assert hits() > 0
+    assert [seq.tables for seq in report.sequences] == [("lock_order_b", "lock_order_a")]
