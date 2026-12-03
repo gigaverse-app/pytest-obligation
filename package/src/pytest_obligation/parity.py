@@ -93,7 +93,10 @@ def assert_fast_path_parity(parity: FastPathParity[Any, Any]) -> None:
             f"{uncalled}; parity on uncalled hooks would pass vacuously"
         )
 
-    _fast_before, fast_after, fast_counts = _run_path(parity, parity.fast_path)
+    fast_before, fast_after, fast_counts = _run_path(parity, parity.fast_path)
+    assert fast_before == ref_before, (
+        f"{parity.name}: initial observations differ: reference {ref_before!r}, fast path {fast_before!r}"
+    )
     assert fast_after == ref_after, (
         f"{parity.name}: fast path diverged from reference state: reference reached {ref_after!r}, "
         f"but fast_path reached {fast_after!r}"

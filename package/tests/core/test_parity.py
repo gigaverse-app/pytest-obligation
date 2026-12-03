@@ -149,3 +149,17 @@ def test_design_errors_reject_blank_or_duplicate_hook_seams_and_scope_closes() -
         )
     )
     assert closed == [True, True]
+
+
+def test_a_noop_fast_path_cannot_start_already_at_the_expected_state() -> None:
+    states = iter([{"value": 0}, {"value": 1}])
+    with pytest.raises(AssertionError, match="initial"):
+        assert_fast_path_parity(
+            FastPathParity(
+                name="different seeds",
+                arrange=lambda: next(states),
+                reference=lambda row: row.update(value=1),
+                fast_path=lambda row: None,
+                observe=lambda row: row["value"],
+            )
+        )
