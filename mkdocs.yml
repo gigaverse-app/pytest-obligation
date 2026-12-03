@@ -75,6 +75,7 @@ extra:
   - docs/adopter-capabilities.md
   - docs/ci-toolkit.md
   - docs/ci.md
+  - docs/verification-is-all-you-need.md
   - package/docs/adopting.md
   - package/docs/aiokafka.md
   - package/docs/architecture.md
@@ -137,6 +138,7 @@ nav:
   - Avoid false greens: package/docs/false-greens.md
   - Track known test debt: package/docs/debt-baseline.md
   - Hold database round trips to a baseline: package/docs/cost-contracts.md
+  - Verification is all you need: docs/verification-is-all-you-need.md
 - Integrations:
   - Framework overview: package/docs/integrations.md
   - aiokafka: package/docs/aiokafka.md
