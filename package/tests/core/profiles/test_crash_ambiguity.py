@@ -433,13 +433,14 @@ def test_generated_profile_c_contract_cases_exercise_opt_in_fault_proofs() -> No
         broken_post["C-assert_dead_claim_with_open_attempt_is_ambiguous"].run()
 
 
-def test_refusal_cannot_be_settled_or_stranded_under_a_retryable_disposition() -> None:
+@pytest.mark.parametrize(("state", "reason"), [("SENT", "terminal state"), ("CLAIMED", "absent from ordinary retry")])
+def test_refusal_cannot_be_settled_or_stranded_under_a_retryable_disposition(state, reason) -> None:
     from pytest_obligation.profiles.crash_ambiguity import assert_clean_refusal_before_provider_call_stays_retryable
 
     machine = _InMemoryMachine()
 
     def lose_work(row):
-        machine.rows[row].state = "SENT"
+        machine.rows[row].state = state
         return "REARM_READY"
 
     binding = _binding(machine).model_copy(
@@ -448,7 +449,7 @@ def test_refusal_cannot_be_settled_or_stranded_under_a_retryable_disposition() -
             "refuse_before_provider_call": _fault(lambda row, token: None),
         }
     )
-    with pytest.raises(AssertionError, match="absent from ordinary retry"):
+    with pytest.raises(AssertionError, match=reason):
         assert_clean_refusal_before_provider_call_stays_retryable(binding)
 
 
@@ -476,3 +477,26 @@ def test_one_provider_call_after_the_classifier_fault_cannot_prove_post_call_fai
         assert_post_call_validation_failure_leaves_ambiguity(
             _binding(_InMemoryMachine()).model_copy(update={"fail_classification_once": fault})
         )
+
+
+def test_clean_refusal_can_schedule_backoff_without_another_reaper_pass():
+    from pytest_obligation.profiles.crash_ambiguity import assert_clean_refusal_before_provider_call_stays_retryable
+
+    machine = _InMemoryMachine()
+    now = [0]
+
+    def backoff(row, token):
+        machine.rows[row].state = "READY"
+
+    def advance(row):
+        now[0] = 10
+
+    binding = _binding(machine).model_copy(
+        update={
+            "refuse_before_provider_call": _fault(backoff),
+            "advance_to_retry": advance,
+            "due_work_ids": lambda: machine.due_work_ids() if now[0] >= 10 else set(),
+            "resolve_stalled": lambda row: pytest.fail("the refusal already scheduled its retry"),
+        }
+    )
+    assert_clean_refusal_before_provider_call_stays_retryable(binding)

@@ -326,3 +326,10 @@ that alias and enter from autocommit so the other session can observe commits.
 For a fast-path comparison, have `FastPathParity.arrange` construct fresh,
 equivalent state twice and have `observe` return a comparable snapshot. The
 proof checks both starting observations, both outcomes, and the per-hook counts.
+
+Class and module hooks observe the transition's Python execution context.
+Join delegated work before returning. For an explicit worker thread that
+belongs to the transition, propagate its context with `contextvars.copy_context().run`.
+A timeout fails the concurrent-edit proof even when application code catches
+it. SQL deadlines bound database work. Give Python waits in the edit callback
+their own deadline or release them during teardown so the worker can exit.

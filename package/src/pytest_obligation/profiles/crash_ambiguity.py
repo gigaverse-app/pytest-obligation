@@ -132,7 +132,7 @@ class AmbiguityAware(HarnessModel):
     #: claimed row. Proves no open attempt is left behind and the row stays
     #: retryable rather than landing in ambiguity.
     refuse_before_provider_call: AmbiguityFault | None = None
-    #: For scheduled backoff, advance the test clock to this row's retry deadline.
+    #: Advance the test clock to this row's retry deadline, if one is scheduled.
     advance_to_retry: Callable[[Any], None] | None = None
 
     #: Optional: exercise a post-call validation or classification hook raising
@@ -368,7 +368,19 @@ def assert_clean_refusal_before_provider_call_stays_retryable(ambiguity: Ambigui
         f"{ambiguity.name}: a pre-call refusal landed the row in {ambiguity.ambiguous_state!r} even though "
         f"no provider call was made"
     )
-    if row_id not in ambiguity.due_work_ids():
+
+    def selected_for_retry() -> bool:
+        assert ambiguity.state_of(row_id) not in ambiguity.terminal_states, (
+            f"{ambiguity.name}: refused work reached a terminal state without a provider call"
+        )
+        if row_id in ambiguity.due_work_ids():
+            return True
+        if ambiguity.advance_to_retry is None:
+            return False
+        ambiguity.advance_to_retry(row_id)
+        return row_id in ambiguity.due_work_ids()
+
+    if not selected_for_retry():
         ambiguity.expire_lease(row_id)
         disposition = ambiguity.resolve_stalled(row_id)
         assert disposition == ambiguity.retryable_disposition, (
@@ -380,9 +392,7 @@ def assert_clean_refusal_before_provider_call_stays_retryable(ambiguity: Ambigui
             f"{ambiguity.ambiguous_state!r} instead of keeping it retryable"
         )
 
-        if ambiguity.advance_to_retry is not None:
-            ambiguity.advance_to_retry(row_id)
-        assert row_id in ambiguity.due_work_ids(), f"{ambiguity.name}: refused work is absent from ordinary retry"
+        assert selected_for_retry(), f"{ambiguity.name}: refused work is absent from ordinary retry"
 
 
 def assert_post_call_validation_failure_leaves_ambiguity(ambiguity: AmbiguityAware) -> None:

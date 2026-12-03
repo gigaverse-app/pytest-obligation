@@ -229,7 +229,7 @@ class HandoffHistory(ExpectedOutcome[HandleT, ObservationT]):
     findings: Findings | None = None
     #: Optional: independent expectations for the midway observation (before recovery)
     #: at named fault histories (e.g. ``"worker died after commit 1"``). Every named
-    #: history must actually run. Callables resolve from arranged inputs before the transition. Fusing commits cannot silently drop a boundary.
+    #: history must run. Callables resolve from arranged inputs before the transition.
     expected_at_fault: dict[str, Any] = {}
     #: Optional: minimum number of commits the transition must perform, preventing
     #: commit fusion from silently deleting an intermediate crash boundary.
