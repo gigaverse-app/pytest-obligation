@@ -5,7 +5,7 @@
 
 ### ⚠ BREAKING CHANGES
 
-* **proofs:** The opt-in `AmbiguityFault.inject` introduced on main in #242 now accepts `fail`. Install the dependency override in the context manager and call `fail(your_exception)` exactly where it raises. Remove the yielded hit counter. The harness samples provider calls at that instant and raises the supplied exception. [Updated example](https://github.com/gigaverse-app/pytest-obligation/blob/fix/observe-proof-boundaries/package/docs/recovery-edge-cases.md#pre-call-refusal-and-post-call-classification-in-profile-c)
+* **proofs:** The opt-in `AmbiguityFault.inject` introduced on main in #242 now accepts `fail`. Install the dependency override in the context manager and call `fail(your_exception)` exactly where it raises. Remove the yielded hit counter. The harness samples provider calls at that instant and raises the supplied exception. [Updated example](https://github.com/gigaverse-app/pytest-obligation/blob/659c0249a85eab2d08a89ab10a6b700c0cc65e8d/package/docs/recovery-edge-cases.md#pre-call-refusal-and-post-call-classification-in-profile-c)
 
 ### Features
 
@@ -15,6 +15,10 @@
 ### Bug fixes
 
 * **proofs:** verify durability outcomes at the observed boundary ([#245](https://github.com/gigaverse-app/pytest-obligation/issues/245)) ([659c024](https://github.com/gigaverse-app/pytest-obligation/commit/659c0249a85eab2d08a89ab10a6b700c0cc65e8d))
+
+### Performance
+
+* Reduce CI wall time and speed up RQ, Celery and Django proof runs. ([#246](https://github.com/gigaverse-app/pytest-obligation/pull/246))
 
 ## [0.27.0](https://github.com/gigaverse-app/pytest-obligation/compare/v0.26.1...v0.27.0) (2026-12-03)
 
