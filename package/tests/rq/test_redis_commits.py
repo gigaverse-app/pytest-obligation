@@ -114,6 +114,7 @@ def test_new_watcher_recognizes_writes_added_to_a_warm_pool(monkeypatch):
     def command(self, *args, **kwargs):
         reply = execute(self, *args, **kwargs)
         if args == ("COMMAND",):
+            assert isinstance(reply, dict)
             if not catalogs:
                 reply.pop("set")
             catalogs.append(True)
