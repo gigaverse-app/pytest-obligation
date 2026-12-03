@@ -44,28 +44,31 @@ What it sees, and what it does not:
   comments are skipped.
 * A lock taken with ``SKIP LOCKED`` or ``NOWAIT`` never waits, so no edge leads
   into a table every lock of which in the transaction was taken that way.
-* Exclusive row locks only. ``FOR SHARE``, ``FOR KEY SHARE`` and ``LOCK TABLE``
-  are not recorded, though they can take part in a deadlock too.
-* Row locks a trigger or a function takes are invisible: they are not in the statement.
-* One process. :data:`LOCK_ORDER_LEDGER` holds what this process recorded, so under
-  ``pytest-xdist`` two tests on different workers that lock in opposite orders are
-  never compared; run the tests that share rows on one worker to compare them.
+* Exclusive row locks only in default ``mode="sql"``. Pass ``mode="pg_locks"``
+  (or use the ``lock_order_pg_locks`` fixture) on PostgreSQL to observe every
+  non-``AccessShareLock`` relation lock held in ``pg_locks`` after each
+  statement inside a transaction — including locks acquired by triggers,
+  database functions, foreign-key checks, ``FOR SHARE``, ``LOCK TABLE``, and
+  unquoted SQL.
+* Cross-worker under ``pytest-xdist``: sequences accepted by
+  :func:`recording_against_the_ledger` (and the ``lock_order`` /
+  ``lock_order_pg_locks`` fixtures) are also forwarded through pytest test
+  reports to the controller, which checks the merged lock-order graph at
+  session end so opposite lock orders on different workers still fail the run.
 
-The locking statements recorded are PostgreSQL's ``FOR [NO KEY] UPDATE [OF ...]``,
-``UPDATE [ONLY]``, ``DELETE FROM [ONLY]``, ``MERGE`` and ``INSERT ... ON CONFLICT
-DO UPDATE``. A plain ``INSERT`` locks only the rows it creates, which no other
-transaction can see yet, so it is not recorded; it can still wait on another
-transaction's uncommitted row with the same unique key, and that wait is not
-recorded either.
+The locking statements recorded in ``mode="sql"`` are PostgreSQL's
+``FOR [NO KEY] UPDATE [OF ...]``, ``UPDATE [ONLY]``, ``DELETE FROM [ONLY]``,
+``MERGE`` and ``INSERT ... ON CONFLICT DO UPDATE``. A plain ``INSERT`` locks
+only the rows it creates, which no other transaction can see yet, so it is not
+recorded in ``mode="sql"``; it can still wait on another transaction's
+uncommitted row with the same unique key, and that wait is not recorded either.
 """
 
 import re
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from graphlib import CycleError, TopologicalSorter
-from itertools import pairwise
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from django.db import DEFAULT_DB_ALIAS, connections
@@ -74,8 +77,26 @@ from pydantic import PrivateAttr
 
 from pytest_obligation.integrations._internal.postgres_sql import blank_literals_and_comments
 from pytest_obligation.integrations._internal.postgres_sql import closing_parenthesis as _closing_parenthesis
-from pytest_obligation.integrations.django.writes import leading_keyword, statement_text
+from pytest_obligation.integrations.django.writes import leading_keyword, require_postgresql, statement_text
+from pytest_obligation.lock_order import LockSequence, assert_consistent_lock_order, record_lock_sequences
 from pytest_obligation.models import HarnessModel, MutableHarnessModel
+
+LockOrderMode = Literal["sql", "pg_locks"]
+
+_PG_LOCKS_QUERY = """
+SELECT DISTINCT c.relname
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON c.oid = l.relation
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE l.pid = pg_catalog.pg_backend_pid()
+  AND l.locktype = 'relation'
+  AND l.granted
+  AND c.relkind IN ('r', 'p')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_temp_%'
+  AND l.mode <> 'AccessShareLock'
+ORDER BY c.relname
+"""
 
 _LOCKING_SELECT = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b", re.IGNORECASE)
 _LOCK_OF = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\s+OF\s+((?:(?:\"[^\"]+\"|\w+)(?:\s*,\s*)?)+)", re.IGNORECASE)
@@ -217,29 +238,32 @@ def _outside_parentheses(sql: str) -> str:
     return "".join(kept)
 
 
-class LockSequence(HarnessModel):
-    """Distinct tables in first-lock order within one outermost transaction."""
-
-    label: str
-    tables: tuple[str, ...]
-    #: Tables every lock of which, in this transaction, was taken without waiting (``SKIP LOCKED``,
-    #: ``NOWAIT``): the transaction never waits for them, so no edge leads into them.
-    without_waiting: frozenset[str] = frozenset()
-    #: Members first seen in one statement have no observed acquisition order within that group.
-    unordered_groups: tuple[frozenset[str], ...] = ()
-
-
 #: Sequences recorded by the ``lock_order`` fixture in this process, so a later
 #: test's transactions are checked against earlier ones.
 LOCK_ORDER_LEDGER: list[LockSequence] = []
+_DEFAULT_LEDGER = LOCK_ORDER_LEDGER
+
+
+def _postgres_transaction_status(database: Any) -> int:
+    """PostgreSQL driver transaction status (0=IDLE, 1=ACTIVE, 2=INTRANS, 3=INERROR)."""
+    raw = getattr(database, "connection", None)
+    info = getattr(raw, "info", None)
+    status = getattr(info, "transaction_status", 0)
+    return int(status) if isinstance(status, int) else 0
 
 
 def _postgres_in_transaction(database: Any) -> bool:
     """Whether a PostgreSQL driver connection currently has an open server-side transaction."""
-    raw = getattr(database, "connection", None)
-    info = getattr(raw, "info", None)
-    status = getattr(info, "transaction_status", 0)
-    return isinstance(status, int) and status != 0
+    return _postgres_transaction_status(database) != 0
+
+
+def _held_relation_locks(database: Any) -> tuple[str, ...]:
+    """Non-read relation locks currently held by this backend in PostgreSQL ``pg_locks``."""
+    raw = database.connection
+    assert raw is not None, "an executing Django statement must have an open PostgreSQL connection"
+    with raw.cursor() as cursor:
+        cursor.execute(_PG_LOCKS_QUERY)
+        return tuple(row[0] for row in cursor.fetchall())
 
 
 class LockOrderRecorder(MutableHarnessModel):
@@ -247,6 +271,7 @@ class LockOrderRecorder(MutableHarnessModel):
 
     label: str
     using: str = DEFAULT_DB_ALIAS
+    mode: LockOrderMode = "sql"
     sequences: list[LockSequence] = []
     # Only acquisitions still held can precede a later lock. Savepoints index this history.
     _held: list[tuple[RowLock, ...]] = PrivateAttr(default_factory=list)
@@ -297,6 +322,25 @@ class LockOrderRecorder(MutableHarnessModel):
         else:
             del self._savepoints[max(0, index) :]
 
+    def _observe_pg_locks(self, database: Any, text: str) -> tuple[RowLock, ...]:
+        sql_locks = row_locks(text)
+        if _postgres_transaction_status(database) != 2:
+            return sql_locks
+        held_now = _held_relation_locks(database)
+        known = {lock.table for step in self._held for lock in step}
+        non_waiting_sql = {lock.table for lock in sql_locks if not lock.waits}
+        waiting_sql = {lock.table for lock in sql_locks if lock.waits}
+        observed: list[RowLock] = [
+            RowLock(table=table, waits=(table not in non_waiting_sql or table in waiting_sql))
+            for table in held_now
+            if table not in known
+        ]
+        # A later waiting lock on a table first acquired via SKIP LOCKED / NOWAIT clears without_waiting.
+        for table in waiting_sql:
+            if table in known and table in held_now:
+                observed.append(RowLock(table=table, waits=True))
+        return tuple(observed)
+
     def __call__(
         self,
         execute: Callable[[str, Any, bool, dict[str, Any]], Any],
@@ -322,7 +366,7 @@ class LockOrderRecorder(MutableHarnessModel):
             finally:
                 self.finish()
         result = execute(sql, params, many, context)
-        locks = row_locks(text)
+        locks = self._observe_pg_locks(database, text) if self.mode == "pg_locks" else row_locks(text)
         if locks:
             self._held.append(locks)
             if database.get_autocommit() and not _postgres_in_transaction(database):
@@ -331,13 +375,20 @@ class LockOrderRecorder(MutableHarnessModel):
 
 
 @contextmanager
-def record_lock_order(label: str, using: str = DEFAULT_DB_ALIAS) -> Iterator[LockOrderRecorder]:
+def record_lock_order(
+    label: str, using: str = DEFAULT_DB_ALIAS, *, mode: LockOrderMode = "sql"
+) -> Iterator[LockOrderRecorder]:
     """Record successful statements until the owning connection commits or rolls back.
 
     A Django atomic block inside a manual transaction only releases a savepoint.
     Observing the connection's boundaries keeps its locks with that outer transaction.
+    Pass ``mode="pg_locks"`` on PostgreSQL to snapshot real held locks from
+    ``pg_locks`` after each statement (catching triggers, functions, FK parent
+    locks, ``FOR SHARE``, ``LOCK TABLE``, and unquoted SQL).
     """
-    recorder = LockOrderRecorder(label=label, using=using)
+    if mode == "pg_locks":
+        require_postgresql(using, "pg_locks lock-order recording", "it queries PostgreSQL pg_locks")
+    recorder = LockOrderRecorder(label=label, using=using, mode=mode)
     target = connections[using]
     original_set_autocommit = target.set_autocommit
 
@@ -366,44 +417,24 @@ def record_lock_order(label: str, using: str = DEFAULT_DB_ALIAS) -> Iterator[Loc
             recorder.finish()
 
 
-def assert_consistent_lock_order(sequences: Iterable[LockSequence]) -> None:
-    """Every pair of tables must be locked in one global order across all recorded transactions."""
-    witness: dict[tuple[str, str], LockSequence] = {}
-    # A table's predecessors: every table some transaction locked before it.
-    graph = TopologicalSorter[str]()
-    for sequence in sequences:
-        for index, first in enumerate(sequence.tables):
-            for second in sequence.tables[index + 1 :]:
-                if second in sequence.without_waiting:
-                    continue  # never waited for, so this transaction cannot be stuck waiting on it
-                if any(first in group and second in group for group in sequence.unordered_groups):
-                    continue
-                witness.setdefault((first, second), sequence)
-                graph.add(second, first)
-    try:
-        graph.prepare()
-    except CycleError as error:
-        # Each node of the reported cycle precedes the next; the first is repeated at the end.
-        cycle: list[str] = error.args[1]
-        lines = [f"  {first} -> {second}  (in {witness[(first, second)].label})" for first, second in pairwise(cycle)]
-        raise AssertionError(
-            "inconsistent row-lock order; these transactions can deadlock each other:\n" + "\n".join(lines)
-        ) from None
-
-
 @contextmanager
-def recording_against_the_ledger(label: str, using: str = DEFAULT_DB_ALIAS) -> Iterator[LockOrderRecorder]:
+def recording_against_the_ledger(
+    label: str, using: str = DEFAULT_DB_ALIAS, *, mode: LockOrderMode = "sql"
+) -> Iterator[LockOrderRecorder]:
     """
     Record, then check what was recorded against every sequence recorded before it.
 
     A later test that reverses an earlier one fails, naming both. Only sequences
-    that pass join :data:`LOCK_ORDER_LEDGER`: a rejected cycle kept there would
+    that pass join :data:`LOCK_ORDER_LEDGER` (and are forwarded to the pytest
+    controller for cross-xdist validation): a rejected cycle kept there would
     fail every later test that checks against it.
     """
-    with record_lock_order(label, using) as recorder:
+    with record_lock_order(label, using, mode=mode) as recorder:
         yield recorder
     assert_consistent_lock_order([*LOCK_ORDER_LEDGER, *recorder.sequences])
     LOCK_ORDER_LEDGER.extend(recorder.sequences)
+    if LOCK_ORDER_LEDGER is _DEFAULT_LEDGER:
+        record_lock_sequences(recorder.sequences)
 
 
 @pytest.fixture
@@ -412,7 +443,21 @@ def lock_order(request: pytest.FixtureRequest) -> Iterator[LockOrderRecorder]:
     Record this test's row-lock order and check it against every sequence recorded so far.
 
     Opt in from any test that drives a production path sharing rows with other
-    production paths; the check runs when the test finishes.
+    production paths; the check runs when the test finishes and merges across
+    ``pytest-xdist`` workers at session end.
     """
     with recording_against_the_ledger(request.node.nodeid) as recorder:
+        yield recorder
+
+
+@pytest.fixture
+def lock_order_pg_locks(request: pytest.FixtureRequest) -> Iterator[LockOrderRecorder]:
+    """
+    Like :func:`lock_order`, using PostgreSQL ``pg_locks`` snapshots after each statement.
+
+    Catches locks invisible to SQL text classification — triggers, database
+    functions, foreign-key parent checks, ``FOR SHARE``, ``LOCK TABLE``, and
+    unquoted SQL — and merges across ``pytest-xdist`` workers at session end.
+    """
+    with recording_against_the_ledger(request.node.nodeid, mode="pg_locks") as recorder:
         yield recorder

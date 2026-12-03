@@ -30,6 +30,13 @@ from pytest_obligation.coverage.config import load_config
 from pytest_obligation.coverage.scan import scan
 from pytest_obligation.history_evidence import capture_histories
 from pytest_obligation.host import Host, configure
+from pytest_obligation.lock_order import (
+    LockSequence,
+    assert_consistent_lock_order,
+    capture_lock_sequences,
+    dump_lock_sequences,
+    load_lock_sequences,
+)
 from pytest_obligation.recording import report, start_recording, stop_recording
 
 VERIFY = "--due-work-verify"
@@ -38,6 +45,7 @@ SUMMARY = "--due-work-summary"
 SUMMARY_PLUGIN = "due-work-summary"
 RECORD = "--due-work-record-findings"
 RECORD_PLUGIN = "due-work-record-findings"
+LOCK_ORDER_PLUGIN = "obligation-lock-order"
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -104,6 +112,8 @@ def pytest_configure(config: pytest.Config) -> None:
     # Under xdist, the controller receives every worker's reports and holds the verdict; a worker
     # sees only its share, and would rescan the whole project at its own session's end for nothing.
     worker = hasattr(config, "workerinput")
+    if not worker:
+        config.pluginmanager.register(_LockOrderLedger(), LOCK_ORDER_PLUGIN)
     if config.getoption(VERIFY) and not worker:
         config.pluginmanager.register(_SuitesRan(config), VERIFY_PLUGIN)
     if config.getoption(SUMMARY) and not worker:
@@ -243,15 +253,67 @@ def pytest_report_teststatus(report: pytest.TestReport, config: pytest.Config) -
     return None
 
 
+class _LockOrderLedger:
+    """Merges accepted lock sequences across all tests and xdist workers, checking the global order at session end."""
+
+    def __init__(self) -> None:
+        self.sequences: list[LockSequence] = []
+        self.error: str | None = None
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        key = (
+            "obligation_lock_order_call"
+            if report.when == "call"
+            else "obligation_lock_order_teardown"
+            if report.when == "teardown"
+            else None
+        )
+        if key is None:
+            return
+        payload = dict(report.user_properties).get(key)
+        if isinstance(payload, str):
+            self.sequences.extend(load_lock_sequences(payload))
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        if not self.sequences:
+            return
+        try:
+            assert_consistent_lock_order(self.sequences)
+        except AssertionError as error:
+            self.error = str(error)
+            if session.exitstatus in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
+                session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+    def pytest_terminal_summary(self, terminalreporter: pytest.TerminalReporter) -> None:
+        if self.error is None:
+            return
+        terminalreporter.section("obligation: inconsistent row-lock order across tests", red=True)
+        for line in self.error.splitlines():
+            terminalreporter.line(line)
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
-    with capture_histories() as evidence:
+    with capture_histories() as evidence, capture_lock_sequences() as lock_sequences:
         try:
             yield
         finally:
             if evidence:
                 # User properties survive xdist and are also retained in JUnit artifacts.
                 item.user_properties.append(("obligation_histories", json.dumps(evidence)))
+            if lock_sequences:
+                item.user_properties.append(("obligation_lock_order_call", dump_lock_sequences(lock_sequences)))
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, None, None]:
+    with capture_lock_sequences() as lock_sequences:
+        try:
+            yield
+        finally:
+            if lock_sequences:
+                item.user_properties.append(("obligation_lock_order_teardown", dump_lock_sequences(lock_sequences)))
 
 
 def _shorten(reason: str, limit: int = 110) -> str:
