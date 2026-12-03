@@ -125,49 +125,30 @@ def test_literal_liveness_check_skips_transaction_probe(monkeypatch: pytest.Monk
     assert worker.commits == 0
 
 
-@pytest.mark.parametrize(
-    ("sql", "expected"),
-    [
-        ('SELECT "app_t"."id" FROM "app_t" WHERE ("app_t"."id" = %s AND "app_t"."x" IN (%s, %s)) LIMIT 21', True),
-        ('SELECT COUNT(*) AS "__count" FROM "app_t" WHERE "app_t"."status" = \'ok; FOR UPDATE\'', True),
-        ('SELECT COALESCE("a", %s), MAX("b") FROM "app_t" /* comment */ WHERE ("c" IS NOT NULL)', True),
-        ("SELECT fail_attempt(%s)", False),
-        ("SELECT(fail_attempt(%s))", False),
-        ('SELECT "fail_attempt"(%s)', False),
-        ("SELECT public.count(*) FROM t", False),
-        ("SELECT /* outer /* inner */ outer */ fail_attempt/* c */(%s)", False),
-        ('SELECT "id" FROM "app_t" WHERE "id" = %s FOR UPDATE', False),
-        ('SELECT "id" FROM "app_t" WHERE "id" = %s FOR SHARE', False),
-        ('SELECT "id" INTO tmp_t FROM "app_t"', False),
-        ("SELECT 1; INSERT INTO t VALUES (1)", False),
-        ("SELECT $$body$$", False),
-        ("SELECT /* unterminated", False),
-        ("SELECT a.id FROM a, readable", False),
-        ("SELECT * FROM (SELECT value FROM readable) sub", False),
-    ],
-)
-def test_pure_read_select_classifier_is_conservative(sql: str, expected: bool) -> None:
-    from pytest_obligation.integrations.django.writes import is_pure_read_select
+def test_read_probe_batches_on_supported_psycopg3_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    from django.db.backends.postgresql.psycopg_any import is_psycopg3
 
-    assert is_pure_read_select(sql) is expected
+    if not is_psycopg3:
+        pytest.skip("psycopg2 uses the serial transaction probe")
+    from psycopg import Pipeline
 
-
-def test_plain_base_table_select_skips_transaction_probe(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pytest_obligation.integrations.django import writes
+    if not Pipeline.is_supported():
+        pytest.skip("libpq does not support pipelines")
 
     pk = _running()
-    probed: list[str] = []
-    original_run = writes._run
+    raw = connection.connection
+    pipelines = []
+    original = raw.pipeline
 
-    def spy_run(database: Any, sql: str, *, fetch: bool = False) -> Any:
-        probed.append(sql)
-        return original_run(database, sql, fetch=fetch)
+    def counted():
+        pipelines.append(1)
+        return original()
 
-    monkeypatch.setattr(writes, "_run", spy_run)
+    monkeypatch.setattr(raw, "pipeline", counted)
     with django_worker_killer(None) as worker:
         assert _status(pk) == Status.RUNNING
         assert ref.LifecycleAttempt.objects.filter(pk=pk).count() == 1
-    assert probed == []
+    assert len(pipelines) == 2
     assert worker.commits == 0
 
 
@@ -335,3 +316,40 @@ def test_autocommit_subquery_view_that_writes_is_a_crash_boundary() -> None:
             assert cursor.fetchone() == (pk,)
     assert _status(pk) == Status.COMPLETE
     assert worker.commits == 1
+
+
+def test_replacing_a_previously_read_table_with_a_writing_view_keeps_the_crash_point() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import connections
+
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE observer_relation (n int)")
+        cursor.execute("INSERT INTO observer_relation VALUES (0)")
+        cursor.execute("CREATE TEMP TABLE recorded_receipt (n int)")
+
+        def replace_table() -> None:
+            try:
+                with transaction.atomic(), connection.cursor() as ddl:
+                    ddl.execute("ALTER TABLE observer_relation RENAME TO observer_original")
+                    ddl.execute(
+                        "CREATE FUNCTION observer_receipt() RETURNS int LANGUAGE plpgsql AS "
+                        "$$ BEGIN INSERT INTO recorded_receipt VALUES (1); RETURN 1; END $$"
+                    )
+                    ddl.execute("CREATE VIEW observer_relation AS SELECT observer_receipt() AS n")
+            finally:
+                connections.close_all()
+
+        try:
+            with ThreadPoolExecutor(1) as pool, django_worker_killer(None) as worker:
+                cursor.execute("SELECT n FROM observer_relation")
+                assert cursor.fetchone() == (0,)
+                pool.submit(replace_table).result(timeout=10)
+                cursor.execute("SELECT n FROM observer_relation")
+                assert cursor.fetchone() == (1,)
+            cursor.execute("SELECT count(*) FROM recorded_receipt")
+            assert cursor.fetchone() == (1,)
+            assert worker.commits == 1
+        finally:
+            cursor.execute("DROP FUNCTION IF EXISTS observer_receipt() CASCADE")
+            cursor.execute("DROP TABLE IF EXISTS observer_original, observer_relation")

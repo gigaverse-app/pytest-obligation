@@ -51,13 +51,11 @@ def django_worker_killer(kill_after: int | None) -> Iterator[DjangoWorker]:
     require_postgresql(DEFAULT_DB_ALIAS, "the commit counter", "it reads transaction-id assignment")
     target = connections[DEFAULT_DB_ALIAS]
     worker = DjangoWorker(target, kill_after)
-    plain_tables: set[str] = set()
     original_commit = target.commit
 
     def commit() -> Any:
         worker.refuse_if_dead()
         result = original_commit()
-        plain_tables.clear()
         worker.committed()
         return result
 
@@ -68,9 +66,7 @@ def django_worker_killer(kill_after: int | None) -> Iterator[DjangoWorker]:
         worker.refuse_if_dead()
         # Outside a transaction a write commits by itself; inside one, only a SQL COMMIT is a boundary,
         # and the transaction stays its owner's (a rollback must still roll back).
-        result, committed = execute_reporting_autocommit_write(
-            execute, sql, params, many, context, plain_tables=plain_tables
-        )
+        result, committed = execute_reporting_autocommit_write(execute, sql, params, many, context)
         if committed:
             worker.committed()
         return result
