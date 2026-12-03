@@ -227,7 +227,7 @@ class HandoffHistory(ExpectedOutcome[HandleT, ObservationT]):
     findings: Findings | None = None
     #: Optional: independent expectations for the midway observation (before recovery)
     #: at named fault histories (e.g. ``"worker died after commit 1"``). Every named
-    #: history must actually run, so fusing commits cannot silently drop a boundary.
+    #: history must actually run. Callables resolve from arranged inputs before the transition. Fusing commits cannot silently drop a boundary.
     expected_at_fault: dict[str, Any] = {}
     #: Optional: minimum number of commits the transition must perform, preventing
     #: commit fusion from silently deleting an intermediate crash boundary.
@@ -660,6 +660,8 @@ def _run(
 ) -> HistoryRun:
     with entered_binding(history.arrange) as handle:
         expected = history.expected_for(handle)
+        midpoint = history.expected_at_fault.get(label)
+        expected_midway = midpoint(handle) if callable(midpoint) else midpoint
         before = history.observe(handle)
         with delivery.session() as session:
             with _worker(history, crash_after, crash_after_call, inject) as worker:
@@ -693,8 +695,6 @@ def _run(
             else:
                 midway = history.observe(handle)
             if label in history.expected_at_fault:
-                raw_expected = history.expected_at_fault[label]
-                expected_midway = raw_expected(handle) if callable(raw_expected) else raw_expected
                 assert_expected_outcome(
                     f"{delivery.name}: handoff {history.name!r} — {label} before recovery",
                     expected_midway,
