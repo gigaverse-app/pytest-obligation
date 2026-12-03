@@ -55,5 +55,3 @@ class LockOrderRecorder(MutableHarnessModel):
             if database.get_autocommit() and not _postgres_in_transaction(database):
                 self.finish()
         return result
-
-

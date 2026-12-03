@@ -6,7 +6,6 @@ file is the trusted part of the contract: it decides which real call each action
 the row is read back. The planted bugs below are what check that it is not too lenient.
 """
 
-import hashlib
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -15,6 +14,7 @@ import pytest
 from fenced_lease_driver import FencedLeaseDriver, View
 from pytest_quint_connect import HistoryContext
 
+from contracts.historical_source import load_snapshot
 from pytest_obligation.references.in_memory import REFERENCE_LEASE_SECONDS, InMemoryOwner
 
 HISTORY = Path(__file__).with_name("history")
@@ -24,10 +24,7 @@ SHIPPED_9AA6FF2_SHA256 = "5011bfb636a17d7a12e7983faaf3b9511c6d45f85353dbc82d73b7
 def _shipped_9aa6ff2() -> type[InMemoryOwner]:
     """InMemoryOwner with the three re-arm methods exactly as shipped at 9aa6ff2, before #217."""
     shipped = HISTORY / "rearm-9aa6ff2.py.txt"
-    text = shipped.read_bytes()
-    assert hashlib.sha256(text).hexdigest() == SHIPPED_9AA6FF2_SHA256, f"{shipped} was edited"
-    namespace: dict[str, Any] = {"UUID": UUID}
-    exec(compile(text, str(shipped), "exec"), namespace)
+    namespace = load_snapshot(shipped, SHIPPED_9AA6FF2_SHA256, {"UUID": UUID})
     methods = {name: namespace[name] for name in ("fenced_retry", "reclaim_stalled", "release_unchanged")}
     return type("ShippedOwner", (InMemoryOwner,), methods)
 

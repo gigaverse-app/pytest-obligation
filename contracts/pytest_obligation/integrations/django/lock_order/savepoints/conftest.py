@@ -1,6 +1,5 @@
 """Map each trace prefix to a real PostgreSQL transaction and read its completed lock report."""
 
-import hashlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,6 +8,7 @@ from django.db import connection, transaction
 from pytest_quint_connect import HistoryContext
 from savepoint_lock_order_driver import SavepointLockOrderDriver, View
 
+from contracts.historical_source import load_snapshot
 from pytest_obligation.integrations.django import lock_order
 
 TABLE = {"a": '"a"', "b": '"b"'}
@@ -27,10 +27,9 @@ class ForgetObservedOrder(lock_order.LockOrderRecorder):
 
 def shipped_recorder():
     source = Path(__file__).with_name("history") / "recorder-1e88901.py.txt"
-    data = source.read_bytes()
-    assert hashlib.sha256(data).hexdigest() == "03cc27a4c9d767300a731bc026ef56d7b5293739578cd1bd84087deb6f4aeaf4"
-    namespace = vars(lock_order).copy()
-    exec(compile(data, str(source), "exec"), namespace)
+    namespace = load_snapshot(
+        source, "952b4ffa68fe44f570c05d057bfb327b82b9eab59e303737a6e23ccc51aa0a3b", vars(lock_order)
+    )
     return namespace["LockOrderRecorder"]
 
 
