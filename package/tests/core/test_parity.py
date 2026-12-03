@@ -163,3 +163,23 @@ def test_a_noop_fast_path_cannot_start_already_at_the_expected_state() -> None:
                 observe=lambda row: row["value"],
             )
         )
+
+
+def test_unrelated_thread_cannot_supply_a_missing_hook():
+    from concurrent.futures import ThreadPoolExecutor
+
+    def fast(svc):
+        svc.hook_skipping_fast_path()
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(_Service().on_reject, "unrelated").result()
+
+    parity = FastPathParity(
+        name="overlapping publisher",
+        arrange=_Service,
+        reference=_Service.reference_path,
+        fast_path=fast,
+        observe=lambda svc: (svc.state, tuple(svc.audit)),
+        hooks={"reject": ExternalCall(_Service, "on_reject")},
+    )
+    with pytest.raises(AssertionError, match="fast_path called 0"):
+        assert_fast_path_parity(parity)

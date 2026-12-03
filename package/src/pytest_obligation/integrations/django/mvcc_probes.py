@@ -28,7 +28,7 @@ from typing import Generic, TypeVar
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
 
-from pytest_obligation.crash_histories import ExternalCall, _install_seam_hook
+from pytest_obligation.crash_histories import ExternalCall, _seam_hook
 from pytest_obligation.integrations.django.worker_connections import (
     database_worker_connection,
     end_stalled_worker_sessions,
@@ -203,21 +203,21 @@ def probe_concurrent_column_edit(
         thread.start()
         _join_worker(thread, worker_wrappers, timeout)
         if error:
-            edit_error.append(error[0])
             raise error[0]
 
     def on_after_call() -> None:
         nonlocal calls, fired
         calls += 1
         if calls == on_call:
+            try:
+                run_edit_on_second_connection()
+            except BaseException as exc:
+                edit_error.append(exc)
+                raise
             fired += 1
-            run_edit_on_second_connection()
 
-    restore = _install_seam_hook(seam, after=on_after_call)
-    try:
+    with _seam_hook(seam, after=on_after_call):
         outcome = transition()
-    finally:
-        restore()
     if edit_error:
         raise edit_error[0]
     assert fired == 1, (

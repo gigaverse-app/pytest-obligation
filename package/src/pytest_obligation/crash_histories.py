@@ -110,9 +110,11 @@ What these histories do not claim:
 
 import concurrent.futures
 import functools
+import threading
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextvars import ContextVar
 from inspect import getattr_static, isasyncgen, isawaitable, iscoroutine, iscoroutinefunction, isgenerator
 from typing import Any, NamedTuple, Protocol, TypeAlias, TypeVar, runtime_checkable
 
@@ -490,39 +492,49 @@ class _Worker:
 _Injection: TypeAlias = tuple[_FaultFamily, int]
 
 
-def _external_call_wrapper(call: ExternalCall, original: Callable[..., Any], worker: _Worker) -> Callable[..., Any]:
-    """Observe completion at one boundary for both direct and deferred results."""
+def _observe_completion(
+    call: ExternalCall, result: Any, after: Callable[[], None], worker: _Worker | None = None
+) -> Any:
+    """Preserve direct values and wait for a coroutine’s effect before observing completion."""
 
-    async def after_await(result: Awaitable[Any]) -> Any:
+    async def after_await(pending: Awaitable[Any]) -> Any:
         try:
-            worker.refuse_if_dead()
-            value = await result
+            if worker is not None:
+                worker.refuse_if_dead()
+            value = await pending
         finally:
-            # A coroutine created before death but awaited in cleanup must
-            # neither execute its effect nor leak as an unawaited coroutine.
-            if worker.dead and iscoroutine(result):
-                result.close()
-        worker.called(call)
+            if worker is not None and worker.dead and iscoroutine(pending):
+                pending.close()
+        after()
         return value
 
-    def dying_after(*args: Any, **kwargs: Any) -> Any:
+    if iscoroutine(result):
+        return after_await(result)
+    _refuse_a_deferred_result(call, result, worker)
+    after()
+    return result
+
+
+def _preserve_async(fn: Callable[..., Any], invoke: Callable[..., Any]) -> Callable[..., Any]:
+    if iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def wrapped(*args: Any, **kwargs: Any) -> Any:
+            return await invoke(*args, **kwargs)
+
+        return wrapped
+    return functools.wraps(fn)(invoke)
+
+
+def _external_call_wrapper(call: ExternalCall, original: Callable[..., Any], worker: _Worker) -> Callable[..., Any]:
+    def invoke(*args: Any, **kwargs: Any) -> Any:
         worker.refuse_if_dead()
-        result = original(*args, **kwargs)
-        if iscoroutine(result):
-            return after_await(result)
-        _refuse_a_deferred_result(call, result, worker)
-        worker.called(call)
-        return result
+        return _observe_completion(call, original(*args, **kwargs), lambda: worker.called(call), worker)
 
-    async def dying_after_await(*args: Any, **kwargs: Any) -> Any:
-        return await dying_after(*args, **kwargs)
-
-    # Preserve coroutine-function introspection for callers such as async_to_sync,
-    # but inspect every result: a sync SDK method may return an awaitable too.
-    return dying_after_await if iscoroutinefunction(original) else dying_after
+    return _preserve_async(original, invoke)
 
 
-def _refuse_a_deferred_result(call: ExternalCall, result: object, worker: _Worker) -> None:
+def _refuse_a_deferred_result(call: ExternalCall, result: object, worker: _Worker | None) -> None:
     """
     A result whose effect happens later, when the caller consumes it, cannot be observed honestly.
 
@@ -541,13 +553,15 @@ def _refuse_a_deferred_result(call: ExternalCall, result: object, worker: _Worke
         kind = "an awaitable that is not a coroutine (a Future, a Task or an awaitable object)"
     else:
         return
-    worker.refused = ObligationContractDesignError(
+    error = ObligationContractDesignError(
         f"the external call {call} returned {kind}, whose effect happens only when the caller consumes it. "
         f"The harness cannot wait for that without changing what the caller receives, and not waiting would "
         f"kill the worker before the effect. Declare the coroutine method underneath it, the one that "
         f"performs the effect, as the seam"
     )
-    raise worker.refused
+    if worker is not None:
+        worker.refused = error
+    raise error
 
 
 def _wrap_seam(call: ExternalCall, wrap: Callable[[Callable[..., Any]], Callable[..., Any]]) -> object:
@@ -562,40 +576,44 @@ def _wrap_seam(call: ExternalCall, wrap: Callable[[Callable[..., Any]], Callable
     return wrap(original)
 
 
-def _install_seam_hook(
+_hook_lock = threading.Lock()
+_active_hooks: list[ExternalCall] = []
+
+
+@contextmanager
+def _seam_hook(
     call: ExternalCall,
     *,
     before: Callable[[], None] | None = None,
     after: Callable[[], None] | None = None,
-) -> Callable[[], None]:
-    """Install a sync/async wrapper invoking ``before``/``after`` hooks around ``call``, returning restore."""
+) -> Iterator[None]:
+    """The descriptor is process-wide. Only calls in the transition's context are evidence."""
+    active = ContextVar[bool]("observing_seam", default=False)
 
     def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
-        if iscoroutinefunction(fn):
-
-            @functools.wraps(fn)
-            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                if before is not None:
-                    before()
-                result = await fn(*args, **kwargs)
-                if after is not None:
-                    after()
-                return result
-
-            return async_wrapper
-
-        @functools.wraps(fn)
-        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+        def invoke(*args: Any, **kwargs: Any) -> Any:
+            if not active.get():
+                return fn(*args, **kwargs)
             if before is not None:
                 before()
             result = fn(*args, **kwargs)
-            if after is not None:
-                after()
-            return result
+            return result if after is None else _observe_completion(call, result, after)
 
-        return sync_wrapper
+        return _preserve_async(fn, invoke)
 
-    return _install(call.owner, call.attribute, _wrap_seam(call, wrap))
+    with _hook_lock:
+        if any(_same_seam(call, other) for other in _active_hooks):
+            raise ObligationContractDesignError(f"overlapping probe scopes for {call}")
+        restore = _install(call.owner, call.attribute, _wrap_seam(call, wrap))
+        _active_hooks.append(call)
+    token = active.set(True)
+    try:
+        yield
+    finally:
+        active.reset(token)
+        with _hook_lock:
+            restore()
+            _active_hooks.remove(call)
 
 
 def _patched_seam(call: ExternalCall, worker: _Worker) -> object:
