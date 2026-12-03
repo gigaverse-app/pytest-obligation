@@ -73,7 +73,7 @@ jobs:
       pull-requests: write # The Quint contract report's sticky comment.
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
       - uses: astral-sh/setup-uv@v7
