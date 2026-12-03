@@ -102,10 +102,12 @@ What these histories do not claim:
   neither counted nor interrupted.
 * Only the connection and the named seams die. Code that calls an unnamed
   external system after the death still runs, where a dead process's would not.
-* Deaths happen inside the transition. A worker that recovery delivers is not
-  killed after its own external calls; prove its replay safety with
-  :class:`~pytest_obligation.profiles.harmless_replay.ReplaySafeEffect`, or
-  run whole processes with :mod:`pytest_obligation.process_histories`.
+* By default, deaths happen inside the transition. Set ``crash_recovery=True`` on
+  a :class:`HandoffHistory` to also kill the first recovery pass after each of
+  its commits and declared external calls (``external_calls`` plus optional
+  ``recovery_external_calls``), followed by a second clean recovery pass. Prove
+  general replay safety with :class:`~pytest_obligation.profiles.harmless_replay.ReplaySafeEffect`,
+  or run whole processes with :mod:`pytest_obligation.process_histories`.
 """
 
 import concurrent.futures
@@ -234,14 +236,27 @@ class HandoffHistory(ExpectedOutcome[HandleT, ObservationT]):
     #: Optional: minimum number of commits the transition must perform, preventing
     #: commit fusion from silently deleting an intermediate crash boundary.
     min_commits: int | None = None
+    #: Optional: also kill the first recovery pass after each of its commits and declared
+    #: external calls, then run a second clean recovery pass and require convergence.
+    crash_recovery: bool = False
+    #: Optional external call seams exercised during recovery (in addition to ``external_calls``).
+    #: Valid only when ``crash_recovery=True``.
+    recovery_external_calls: tuple[ExternalCall, ...] = ()
 
     def model_post_init(self, _context: Any) -> None:
         if self.min_commits is not None and self.min_commits < 1:
             raise ObligationContractDesignError(
                 f"handoff {self.name!r} min_commits must be at least 1, got {self.min_commits!r}"
             )
+        if self.recovery_external_calls and not self.crash_recovery:
+            raise ObligationContractDesignError(
+                f"handoff {self.name!r} declares recovery_external_calls without crash_recovery=True"
+            )
         # Wrapped twice, every call would be counted twice and the deaths misplaced.
-        _require_distinct_seams(((None, call) for call in self.external_calls), context=f"handoff {self.name!r}")
+        _require_distinct_seams(
+            ((None, call) for call in (*self.external_calls, *self.recovery_external_calls)),
+            context=f"handoff {self.name!r}",
+        )
 
 
 def _require_distinct_seams(seams: Iterable[tuple[str | None, ExternalCall]], *, context: str) -> None:
@@ -387,6 +402,11 @@ class HistoryRun(HarnessModel):
     #: Whether the run was interrupted: a death, a failed callback or receiver, a refused publication,
     #: a lost reply, or its messages lost.
     interrupted: bool = False
+    #: Commits and declared external calls observed during recovery when ``crash_recovery=True``.
+    recovery_commits: int = 0
+    recovery_calls: int = 0
+    #: Positions in ``HandoffHistory.recovery_external_calls`` of the seams recovery actually called.
+    recovery_exercised: tuple[int, ...] = ()
 
 
 class _FaultFamily(NamedTuple):
@@ -630,21 +650,26 @@ def _patched_seam(call: ExternalCall, worker: _Worker) -> object:
 
 @contextmanager
 def _worker(
-    history: HandoffHistory[Any, Any],
+    seams: tuple[ExternalCall, ...],
     crash_after: int | None,
     crash_after_call: int | None,
     inject: _Injection | None,
+    *,
+    include_fault_families: bool = True,
 ) -> Iterator[_Worker]:
     host = current_host()
     with ExitStack() as stack:
         database = stack.enter_context(host.worker_killer(crash_after)) if host.worker_killer is not None else None
         faults: dict[str, CountedFaults | None] = {}
         for family in _FAULT_FAMILIES:
-            breaker = getattr(host, family.breaker)
-            fail_at = inject[1] if inject is not None and inject[0] is family else None
-            faults[family.counted] = stack.enter_context(breaker(fail_at)) if breaker is not None else None
+            if include_fault_families:
+                breaker = getattr(host, family.breaker)
+                fail_at = inject[1] if inject is not None and inject[0] is family else None
+                faults[family.counted] = stack.enter_context(breaker(fail_at)) if breaker is not None else None
+            else:
+                faults[family.counted] = None
         worker = _Worker(database, faults, crash_after_call)
-        for call in history.external_calls:
+        for call in seams:
             stack.callback(_install(call.owner, call.attribute, _patched_seam(call, worker)))
         yield worker
 
@@ -673,6 +698,52 @@ def _install(owner: object, name: str, replacement: object) -> Callable[[], None
     return lambda: delattr(owner, name)
 
 
+def _execute_in_worker(action: Callable[[], object], worker: _Worker, *, subject: str) -> None:
+    try:
+        action()
+    # KeyboardInterrupt and SystemExit are the operator's, never the history's to judge.
+    except (Exception, WorkerDied, BaseExceptionGroup) as error:
+        if not _absorbed(error, worker):
+            raise
+        _release(error)
+    else:
+        assert not worker.dead, (
+            f"{subject} kept running after its worker died: something caught WorkerDied "
+            f"(a BaseException) and carried on. A dead process runs nothing further, so a handoff made "
+            f"after the catch would converge falsely; let it propagate"
+        )
+    if worker.refused is not None:
+        # Reported even when the code under test swallowed it, before anything else is judged.
+        raise worker.refused
+
+
+def _invoke_recovery(session: DeliverySession, delivery: Delivery, history: HandoffHistory[Any, Any]) -> None:
+    if history.recovery_ticks:
+        if not isinstance(session, RecoveryDeliverySession):
+            raise ObligationContractDesignError(
+                f"{delivery.name}: delivery must support recover_with for declared recovery_ticks"
+            )
+        session.recover_with(history.recovery_ticks)
+    else:
+        session.recover()
+
+
+def _exercised_indices(declared: tuple[ExternalCall, ...], seen: list[ExternalCall]) -> tuple[int, ...]:
+    return tuple(index for index, call in enumerate(declared) if any(item is call for item in seen))
+
+
+class _BaseScenario(NamedTuple):
+    label: str
+    lose: bool = False
+    crash_after: int | None = None
+    crash_after_call: int | None = None
+    inject: _Injection | None = None
+
+
+def _recovery_death_label(base_label: str, death: str) -> str:
+    return death if base_label == "normal operation" else f"{base_label}; {death}"
+
+
 def _run(
     delivery: Delivery,
     history: HandoffHistory[Any, Any],
@@ -682,59 +753,84 @@ def _run(
     crash_after: int | None = None,
     crash_after_call: int | None = None,
     inject: _Injection | None = None,
+    observe_recovery: bool = False,
+    recovery_crash_after: int | None = None,
+    recovery_crash_after_call: int | None = None,
 ) -> HistoryRun:
+    crashing_recovery = recovery_crash_after is not None or recovery_crash_after_call is not None
+    recovery_seams = (*history.external_calls, *history.recovery_external_calls)
     with entered_binding(history.arrange) as handle:
         expected = history.expected_for(handle)
         midpoint = history.expected_at_fault.get(label)
         expected_midway = midpoint(handle) if callable(midpoint) else midpoint
         before = history.observe(handle)
+        midway: Any = before
+        recovery_commits = 0
+        recovery_calls = 0
+        recovery_exercised: tuple[int, ...] = ()
         with delivery.session() as session:
-            with _worker(history, crash_after, crash_after_call, inject) as worker:
-                try:
-                    history.transition(handle)
-                # KeyboardInterrupt and SystemExit are the operator's, never the history's to judge.
-                except (Exception, WorkerDied, BaseExceptionGroup) as error:
-                    if not _absorbed(error, worker):
-                        raise
-                    _release(error)
-                else:
-                    assert not worker.dead, (
-                        f"handoff {history.name!r} kept running after its worker died: something caught WorkerDied "
-                        f"(a BaseException) and carried on. A dead process runs nothing further, so a handoff made "
-                        f"after the catch would converge falsely; let it propagate"
-                    )
-                if worker.refused is not None:
-                    # Reported even when the transition swallowed it, before anything else is judged.
-                    raise worker.refused
-                commits, calls = worker.commits, worker.calls
-                exercised = tuple(
-                    index
-                    for index, declared in enumerate(history.external_calls)
-                    if any(seen is declared for seen in worker.seams)
+            with _worker(history.external_calls, crash_after, crash_after_call, inject) as worker:
+                _execute_in_worker(
+                    lambda: history.transition(handle),
+                    worker,
+                    subject=f"handoff {history.name!r}",
                 )
+                commits, calls = worker.commits, worker.calls
+                exercised = _exercised_indices(history.external_calls, worker.seams)
                 counts = {family.counted: worker.count(family) for family in _FAULT_FAMILIES}
-                interrupted = worker.dead or bool(worker.injected_failures)
+                interrupted = worker.dead or bool(worker.injected_failures) or lose
             if lose:
                 session.lose()
+            if not crashing_recovery:
                 midway = history.observe(handle)
-            else:
-                midway = history.observe(handle)
-            if label in history.expected_at_fault:
-                assert_expected_outcome(
-                    f"{delivery.name}: handoff {history.name!r} — {label} before recovery",
-                    expected_midway,
-                    midway,
-                )
+                if label in history.expected_at_fault:
+                    assert_expected_outcome(
+                        f"{delivery.name}: handoff {history.name!r} — {label} before recovery",
+                        expected_midway,
+                        midway,
+                    )
             if not lose:
                 session.deliver()
-            if history.recovery_ticks:
-                if not isinstance(session, RecoveryDeliverySession):
-                    raise ObligationContractDesignError(
-                        f"{delivery.name}: delivery must support recover_with for declared recovery_ticks"
+            if crashing_recovery:
+                with _worker(
+                    recovery_seams,
+                    recovery_crash_after,
+                    recovery_crash_after_call,
+                    None,
+                    include_fault_families=False,
+                ) as rec_worker:
+                    _execute_in_worker(
+                        lambda: _invoke_recovery(session, delivery, history),
+                        rec_worker,
+                        subject=f"recovery of handoff {history.name!r}",
                     )
-                session.recover_with(history.recovery_ticks)
+                    interrupted = rec_worker.dead
+                midway = history.observe(handle)
+                if label in history.expected_at_fault:
+                    assert_expected_outcome(
+                        f"{delivery.name}: handoff {history.name!r} — {label} before recovery",
+                        expected_midway,
+                        midway,
+                    )
+                _invoke_recovery(session, delivery, history)
+            elif observe_recovery:
+                with _worker(
+                    recovery_seams,
+                    None,
+                    None,
+                    None,
+                    include_fault_families=False,
+                ) as rec_worker:
+                    _execute_in_worker(
+                        lambda: _invoke_recovery(session, delivery, history),
+                        rec_worker,
+                        subject=f"recovery of handoff {history.name!r}",
+                    )
+                    recovery_commits = rec_worker.commits
+                    recovery_calls = rec_worker.calls
+                    recovery_exercised = _exercised_indices(history.recovery_external_calls, rec_worker.seams)
             else:
-                session.recover()
+                _invoke_recovery(session, delivery, history)
         return HistoryRun(
             label=label,
             expected=expected,
@@ -744,7 +840,10 @@ def _run(
             commits=commits,
             calls=calls,
             exercised=exercised,
-            interrupted=interrupted or lose,
+            interrupted=interrupted,
+            recovery_commits=recovery_commits,
+            recovery_calls=recovery_calls,
+            recovery_exercised=recovery_exercised,
             **counts,
         )
 
@@ -894,12 +993,70 @@ def assert_declared_outcome(name: str, delivered: HistoryRun) -> None:
     assert_expected_outcome(f"{name} — normal operation", delivered.expected, delivered.after)
 
 
+def _run_recovery_crash_histories(
+    delivery: Delivery,
+    history: HandoffHistory[Any, Any],
+    base_runs: list[tuple[_BaseScenario, HistoryRun]],
+) -> list[HistoryRun]:
+    recovery_exercised = {index for _, run in base_runs for index in run.recovery_exercised}
+    unused = [
+        str(call) for index, call in enumerate(history.recovery_external_calls) if index not in recovery_exercised
+    ]
+    assert not unused, (
+        f"{delivery.name}: handoff {history.name!r} names recovery external calls recovery never called: "
+        f"{', '.join(unused)}. No recovery death after those calls was tried. Name the seams recovery actually calls"
+    )
+    assert any(run.recovery_commits or run.recovery_calls for _, run in base_runs), (
+        f"{delivery.name}: handoff {history.name!r} sets crash_recovery=True, but recovery committed nothing "
+        f"and made no declared external call in any base history, so no recovery death could be tried"
+    )
+    extra: list[HistoryRun] = []
+    for scenario, base in base_runs:
+        for rk in range(1, base.recovery_commits + 1):
+            crashed = _run(
+                delivery,
+                history,
+                label=_recovery_death_label(scenario.label, f"recovery died after commit {rk}"),
+                lose=scenario.lose,
+                crash_after=scenario.crash_after,
+                crash_after_call=scenario.crash_after_call,
+                inject=scenario.inject,
+                recovery_crash_after=rk,
+            )
+            assert crashed.interrupted, (
+                f"{delivery.name}: handoff {history.name!r} recovery committed {base.recovery_commits} time(s) "
+                f"after {scenario.label!r}, but the rerun never reached recovery commit {rk}. Recovery commits "
+                f"nondeterministically, so its histories are not reproducible"
+            )
+            extra.append(crashed)
+        for rj in range(1, base.recovery_calls + 1):
+            crashed = _run(
+                delivery,
+                history,
+                label=_recovery_death_label(scenario.label, f"recovery died after external call {rj}"),
+                lose=scenario.lose,
+                crash_after=scenario.crash_after,
+                crash_after_call=scenario.crash_after_call,
+                inject=scenario.inject,
+                recovery_crash_after_call=rj,
+            )
+            assert crashed.interrupted, (
+                f"{delivery.name}: handoff {history.name!r} recovery made {base.recovery_calls} external call(s) "
+                f"after {scenario.label!r}, but the rerun never reached recovery external call {rj}. Recovery calls "
+                f"nondeterministically, so its histories are not reproducible"
+            )
+            extra.append(crashed)
+    return extra
+
+
 def crash_histories(delivery: Delivery, history: HandoffHistory[Any, Any]) -> list[HistoryRun]:
     """Run normal operation and every interrupted history; normal operation first."""
     assert_handoff_bindings_are_production_bound(delivery, history)
     # Required, so that "every commit" can never quietly mean "none".
     current_host().require("worker_killer")
-    delivered = _run(delivery, history, label="normal operation")
+    observe_recovery = history.crash_recovery
+    normal_scenario = _BaseScenario(label="normal operation")
+    delivered = _run(delivery, history, label=normal_scenario.label, observe_recovery=observe_recovery)
     assert delivered.after != delivered.before, (
         f"{delivery.name}: handoff {history.name!r} — positive control failed: normal operation left the "
         f"observation unchanged ({delivered.before!r}), so no history could diverge"
@@ -911,12 +1068,15 @@ def crash_histories(delivery: Delivery, history: HandoffHistory[Any, Any]) -> li
         _run(delivery, history, label="normal operation, again"),
     )
     runs = [delivered]
+    base_runs: list[tuple[_BaseScenario, HistoryRun]] = [(normal_scenario, delivered)]
     with delivery.session() as probe:
         can_lose = probe.can_lose
     counted = delivered
     if can_lose:
-        counted = _run(delivery, history, label="notifications lost", lose=True)
+        lost_scenario = _BaseScenario(label="notifications lost", lose=True)
+        counted = _run(delivery, history, label=lost_scenario.label, lose=True, observe_recovery=observe_recovery)
         runs.append(counted)
+        base_runs.append((lost_scenario, counted))
     assert counted.commits, (
         f"{delivery.name}: handoff {history.name!r} committed nothing the host's worker killer saw, so there is "
         f"no boundary to crash after. Bind a transition that commits on the connection the killer watches"
@@ -934,29 +1094,39 @@ def crash_histories(delivery: Delivery, history: HandoffHistory[Any, Any]) -> li
         f"{', '.join(unused)}. No death after those calls was tried. Name the seams the transition actually calls"
     )
     for k in range(1, counted.commits + 1):
-        crashed = _run(delivery, history, label=f"worker died after commit {k}", crash_after=k)
+        scenario = _BaseScenario(label=f"worker died after commit {k}", crash_after=k)
+        crashed = _run(delivery, history, label=scenario.label, crash_after=k, observe_recovery=observe_recovery)
         assert crashed.interrupted, (
             f"{delivery.name}: handoff {history.name!r} committed {counted.commits} time(s), but the rerun never "
             f"reached commit {k}. The transition commits nondeterministically, so its histories are not reproducible"
         )
         runs.append(crashed)
+        base_runs.append((scenario, crashed))
     for j in range(1, counted.calls + 1):
-        crashed = _run(delivery, history, label=f"worker died after external call {j}", crash_after_call=j)
+        scenario = _BaseScenario(label=f"worker died after external call {j}", crash_after_call=j)
+        crashed = _run(delivery, history, label=scenario.label, crash_after_call=j, observe_recovery=observe_recovery)
         assert crashed.interrupted, (
             f"{delivery.name}: handoff {history.name!r} made {counted.calls} external call(s), but the rerun never "
             f"reached call {j}. The transition calls nondeterministically, so its histories are not reproducible"
         )
         runs.append(crashed)
+        base_runs.append((scenario, crashed))
     for family in _FAULT_FAMILIES:
         made = getattr(counted, family.counted)
         for i in range(1, made + 1):
-            failed = _run(delivery, history, label=family.label.format(i=i), inject=(family, i))
+            scenario = _BaseScenario(label=family.label.format(i=i), inject=(family, i))
+            failed = _run(
+                delivery, history, label=scenario.label, inject=(family, i), observe_recovery=observe_recovery
+            )
             assert failed.interrupted, (
                 f"{delivery.name}: handoff {history.name!r} {family.made.format(n=made)}, but the rerun never "
                 f"reached {family.occurrence} {i}. The transition {family.varies} nondeterministically, so its "
                 f"histories are not reproducible"
             )
             runs.append(failed)
+            base_runs.append((scenario, failed))
+    if history.crash_recovery:
+        runs.extend(_run_recovery_crash_histories(delivery, history, base_runs))
     if history.expected_at_fault:
         ran_labels = {run.label for run in runs}
         missing = sorted(set(history.expected_at_fault) - ran_labels)

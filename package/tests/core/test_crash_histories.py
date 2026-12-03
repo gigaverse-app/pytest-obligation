@@ -384,3 +384,88 @@ def test_midpoint_requirement_is_derived_from_arrangement_before_transition(ledg
     )
     with pytest.raises(AssertionError, match="before recovery.*running"):
         assert_crash_at_every_commit_converges(ref.RETRY_DELIVERY, history)
+
+
+def test_crash_during_recovery_catches_split_commit_recovery_that_strands_rows(ledger_host: Host) -> None:
+    base = _retry(ref.fail_with_atomic_handoff)
+    # Single-fault histories converge because the recovery pass itself is never killed.
+    assert_crash_at_every_commit_converges(ref.SPLIT_STRANDING_RECOVERY_DELIVERY, base)
+    # Double-fault histories kill recovery after commit 1 (claimed), catching the stranded row.
+    with pytest.raises(
+        HistoriesDiverged, match=r"'recovery died after commit 1': \('retryable_failed', \('claimed',\)\)"
+    ):
+        assert_crash_at_every_commit_converges(
+            ref.SPLIT_STRANDING_RECOVERY_DELIVERY, base.model_copy(update={"crash_recovery": True})
+        )
+
+
+def test_crash_during_recovery_converges_when_recovery_reclaims_partial_progress(ledger_host: Host) -> None:
+    history = _retry(ref.fail_with_atomic_handoff).model_copy(
+        update={
+            "crash_recovery": True,
+            "expected_at_fault": {
+                "recovery died after commit 1": (ref.RETRYABLE_FAILED, (ref.CLAIMED,)),
+                "worker died after commit 1; recovery died after commit 1": (ref.RETRYABLE_FAILED, (ref.CLAIMED,)),
+            },
+        }
+    )
+    assert_crash_at_every_commit_converges(ref.SPLIT_RECLAIMING_RECOVERY_DELIVERY, history)
+
+
+def test_crash_during_recovery_catches_unkeyed_recovery_external_call_and_passes_keyed(ledger_host: Host) -> None:
+    outbox = HandoffHistory(
+        name="outbox dispatch",
+        arrange=ref.running_attempt,
+        transition=ref.request_outbox_work,
+        observe=ref.status_and_notifications,
+        crash_recovery=True,
+        recovery_external_calls=(ExternalCall(ref.RECIPIENT, "notify"),),
+    )
+    with pytest.raises(HistoriesDiverged, match=r"'recovery died after external call 1': \('complete', 2\)"):
+        assert_crash_at_every_commit_converges(ref.OUTBOX_NOTIFYING_DELIVERY, outbox)
+
+    keyed = outbox.model_copy(update={"recovery_external_calls": (ExternalCall(ref.RECIPIENT, "notify_once"),)})
+    assert_crash_at_every_commit_converges(ref.OUTBOX_NOTIFYING_ONCE_DELIVERY, keyed)
+
+
+def test_crash_during_recovery_reuses_transition_external_calls_during_recovery(ledger_host: Host) -> None:
+    history = _notifying(ref.complete_notifying_once, "notify_once").model_copy(update={"crash_recovery": True})
+    runs = assert_pinned_outcomes(ref.NOTIFYING_ONCE_DELIVERY, history, delivered=(ref.COMPLETE, 1), outcomes={})
+    labels = {run.label for run in runs}
+    assert "worker died after external call 1; recovery died after external call 1" in labels
+    assert "worker died after external call 1; recovery died after commit 1" in labels
+
+
+def test_crash_during_recovery_design_errors_and_positive_controls(ledger_host: Host) -> None:
+    from pytest_obligation.models import ObligationContractDesignError
+
+    with pytest.raises(ObligationContractDesignError, match="without crash_recovery=True"):
+        _retry(ref.fail_with_atomic_handoff).model_copy(
+            update={"recovery_external_calls": (ExternalCall(ref.RECIPIENT, "notify"),)}
+        )
+
+    with pytest.raises(ObligationContractDesignError, match="twice"):
+        _notifying(ref.complete_notifying_once, "notify_once").model_copy(
+            update={
+                "crash_recovery": True,
+                "recovery_external_calls": (ExternalCall(ref.RECIPIENT, "notify_once"),),
+            }
+        )
+
+    unused_seam = HandoffHistory(
+        name="outbox unused seam",
+        arrange=ref.running_attempt,
+        transition=ref.request_outbox_work,
+        observe=ref.status_and_notifications,
+        crash_recovery=True,
+        recovery_external_calls=(ExternalCall(ref.RECIPIENT, "notify"),),
+    )
+    with pytest.raises(AssertionError, match=r"recovery never called: Recipient\.notify\.") as error:
+        assert_crash_at_every_commit_converges(ref.OUTBOX_NOTIFYING_ONCE_DELIVERY, unused_seam)
+    assert not isinstance(error.value, HistoriesDiverged)
+
+    with pytest.raises(AssertionError, match="recovery committed nothing and made no declared external call") as error:
+        assert_crash_at_every_commit_converges(
+            ref.INERT_DELIVERY, _retry(ref.fail_with_atomic_handoff).model_copy(update={"crash_recovery": True})
+        )
+    assert not isinstance(error.value, HistoriesDiverged)

@@ -253,3 +253,15 @@ def test_a_findings_table_pins_what_each_history_leaves() -> None:
         AssertionError, match=r"after-commit callback 2 failed: pinned .*, now \('retryable_failed', \(\)\)"
     ):
         assert_pinned_outcomes(ref.RETRY_DELIVERY, history, delivered=runs[0].after, outcomes=moved)
+
+
+def test_crash_during_recovery_converges_on_postgresql() -> None:
+    retry = _history(ref.classify_retryable_failure_atomically).model_copy(update={"crash_recovery": True})
+    runs = crash_histories(ref.RETRY_DELIVERY, retry)
+    assert any("recovery died after commit 1" in run.label for run in runs)
+    _converges(ref.RETRY_DELIVERY, retry)
+
+    notify = _notifying(ref.complete_attempt_notifying_once, "notify_once").model_copy(update={"crash_recovery": True})
+    notify_runs = crash_histories(ref.NOTIFYING_ONCE_DELIVERY, notify)
+    assert any("recovery died after external call 1" in run.label for run in notify_runs)
+    _converges(ref.NOTIFYING_ONCE_DELIVERY, notify)
