@@ -276,11 +276,6 @@ jobs:
       # Each xdist worker takes its own four Redis databases (tests/redis_databases.py), so cases that
       # empty theirs cannot wipe another worker's; four workers use all 16 of the service's databases.
       - run: uv run --no-sync python -m pytest_obligation.integrations.redis_server -- pytest package/tests/rq package/tests/celery_worker integration_tests/rq integration_tests/celery_worker -p no:django -rxX -n 4 --dist worksteal --durations=10 --due-work-summary --due-work-explore=smoke --due-work-check-fixtures --due-work-require-assessed --due-work-profile-report=profiles-redis.json --junitxml=adopters-redis.xml
-      - name: Verify detector sensitivity against reverted Celery fixes
-        run: uv run --no-sync python scripts/check_celery_regressions.py
-      # The framework tutorial's RQ example: its own pytest root and host, on the database REDIS_URL names.
-      - run: uv run --no-sync python -m pytest_obligation.integrations.redis_server -- pytest --due-work-check-fixtures
-        working-directory: examples/rq_tutorial
 
       - name: Require the promised adopters and executed capabilities
         run: |
@@ -300,6 +295,26 @@ jobs:
             adopters-*.xml
             demos/**/adopters-*.xml
           if-no-files-found: error
+
+  # Celery regression controls and the standalone RQ tutorial run alongside the main redis suite.
+  redis-controls:
+    needs: select-tests
+    if: >-
+      ${{ always() && !cancelled() && (needs.select-tests.result != 'success' ||
+          fromJSON(needs.select-tests.outputs.lanes).redis) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: gigaverse-app/ci-esta/actions/setup-cached-uv@v1
+        with:
+          python-version: '3.14'
+          sync-args: --all-packages --no-default-groups --extra rq --extra celery --extra exploration
+      - run: sudo apt-get update && sudo apt-get install -y redis-server
+      - name: Verify detector sensitivity against reverted Celery fixes
+        run: uv run --no-sync python scripts/check_celery_regressions.py
+      # The framework tutorial's RQ example: its own pytest root and host, on the database REDIS_URL names.
+      - run: uv run --no-sync python -m pytest_obligation.integrations.redis_server -- pytest --due-work-check-fixtures
+        working-directory: examples/rq_tutorial
 
   mongodb:
     needs: select-tests
@@ -419,10 +434,9 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-      # Saleor too: the README's demo GIF shows the coverage scan of its checkout. Wagtail's source is
-      # what the Wagtail demo's coverage check reads; the demo itself runs the wheel from PyPI.
-      - run: uv run --no-project python demos/fetch_upstream.py procrastinate dbos-demo-apps saleor wagtail
-      - run: uv sync --all-packages --locked --no-default-groups --extra django --extra exploration --group demos --group xdist
+      # Saleor too: the README's demo GIF shows the coverage scan of its checkout.
+      - run: uv run --no-project python demos/fetch_upstream.py procrastinate dbos-demo-apps saleor
+      - run: uv sync --all-packages --locked --no-default-groups --extra django --extra exploration --group demos
       # procrastinate's demos ship only in its source tree, pinned by fetch_upstream.py.
       - run: uv pip install -e demos/.upstream/procrastinate
       - name: Postgres without durability
@@ -436,6 +450,74 @@ jobs:
           -rxX --durations=15 --due-work-check-fixtures --due-work-require-assessed --due-work-profile-report=profiles-procrastinate.json --junitxml=adopters-procrastinate.xml
       - name: DBOS transactional-outbox
         run: uv run --no-sync pytest demos/dbos_transactional_outbox -p no:django -rxX --durations=15 --due-work-check-fixtures --due-work-require-assessed --due-work-profile-report=profiles-dbos.json --junitxml=adopters-dbos.xml
+      - name: the README's demo GIF prints what the harness prints
+        run: uv run --no-sync pytest demos/test_readme_gif.py -p no:django --durations=15
+      # Each demo is an adopter: its handoffs are checked the way an adopter's CI checks them.
+      - name: procrastinate demo_django, every handoff accounted for
+        uses: ./check
+        with:
+          working-directory: demos/procrastinate_demo_django
+          package: ${{ github.workspace }}/package
+      - name: DBOS transactional-outbox, every handoff accounted for
+        uses: ./check
+        with:
+          working-directory: demos/dbos_transactional_outbox
+          package: ${{ github.workspace }}/package
+
+      - name: Require the promised adopters and executed capabilities
+        run: |
+          uv run --no-sync python scripts/check_adoption_cases.py adopters-procrastinate.xml --replay "*TestTheDemoAsShipped*REPLAY_SAFE_EXECUTION" --replay "*TestTheDemoWithItsFixes*REPLAY_SAFE_EXECUTION"
+          uv run --no-sync python scripts/check_adoption_cases.py adopters-dbos.xml --replay "*TestPlaceOrder*REPLAY_SAFE_EXECUTION"
+          uv run --no-sync python scripts/check_adoption_report.py profiles-procrastinate.json --contract "procrastinate demo_django: create book" --contract "procrastinate demo_django: create book, with its fixes" --exercised I
+          uv run --no-sync python scripts/check_adoption_report.py profiles-dbos.json --contract "DBOS transactional-outbox: place order" --verified I --exercised H J
+      - name: Keep executed profile evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: profiles-demos
+          path: |
+            profiles-*.json
+            demos/**/profiles-*.json
+            adopters-*.xml
+            demos/**/adopters-*.xml
+          if-no-files-found: error
+
+  demos-wagtail:
+    needs: select-tests
+    if: >-
+      ${{ always() && !cancelled() && (needs.select-tests.result != 'success' ||
+          fromJSON(needs.select-tests.outputs.lanes).demos) }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGPORT: "5432"
+    steps:
+      - name: Match PostgreSQL clients to the service
+        uses: gigaverse-app/ci-esta/actions/postgres-client@v1
+        with:
+          image: postgres:16
+      - uses: actions/checkout@v7
+        with:
+          # The check action builds the harness from this checkout; its version comes from git tags.
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      # Wagtail's source is what the Wagtail demo's coverage check reads; the demo itself runs the wheel from PyPI.
+      - run: uv run --no-project python demos/fetch_upstream.py wagtail
+      - run: uv sync --all-packages --locked --no-default-groups --extra django --extra exploration --group demos --group xdist
+      - name: Postgres without durability
+        run: demos/throwaway_postgres.sh
       # Migrating Wagtail's test database is most of its run, and depends only on the pinned packages
       # (uv.lock) and the demo's settings: restored from the cached dump when the key matches.
       - uses: actions/cache@v6
@@ -458,32 +540,14 @@ jobs:
         env:
           PGDATABASE: wagtail_tasks
         run: uv run --no-sync --project ../.. pytest -n 4 --dist worksteal --reuse-db --due-work-verify --durations=15 --due-work-check-fixtures --due-work-require-assessed --due-work-profile-report=profiles-wagtail.json --junitxml=adopters-wagtail.xml
-      - name: the README's demo GIF prints what the harness prints
-        run: uv run --no-sync pytest demos/test_readme_gif.py -p no:django --durations=15
-      # Each demo is an adopter: its handoffs are checked the way an adopter's CI checks them.
-      - name: procrastinate demo_django, every handoff accounted for
-        uses: ./check
-        with:
-          working-directory: demos/procrastinate_demo_django
-          package: ${{ github.workspace }}/package
-      - name: DBOS transactional-outbox, every handoff accounted for
-        uses: ./check
-        with:
-          working-directory: demos/dbos_transactional_outbox
-          package: ${{ github.workspace }}/package
       - name: Wagtail on django-tasks-db, every handoff accounted for
         uses: ./check
         with:
           working-directory: demos/wagtail_tasks
           package: ${{ github.workspace }}/package
-
       - name: Require the promised adopters and executed capabilities
         run: |
-          uv run --no-sync python scripts/check_adoption_cases.py adopters-procrastinate.xml --replay "*TestTheDemoAsShipped*REPLAY_SAFE_EXECUTION" --replay "*TestTheDemoWithItsFixes*REPLAY_SAFE_EXECUTION"
-          uv run --no-sync python scripts/check_adoption_cases.py adopters-dbos.xml --replay "*TestPlaceOrder*REPLAY_SAFE_EXECUTION"
           uv run --no-sync python scripts/check_adoption_cases.py demos/wagtail_tasks/adopters-wagtail.xml --replay "*TestWagtailMedia*REPLAY_SAFE_EXECUTION-feature" --replay "*TestWagtailMedia*REPLAY_SAFE_EXECUTION-image" --replay "*TestWagtailMedia*REPLAY_SAFE_EXECUTION-document" --replay "*TestWagtailPublishing*REPLAY_SAFE_EXECUTION"
-          uv run --no-sync python scripts/check_adoption_report.py profiles-procrastinate.json --contract "procrastinate demo_django: create book" --contract "procrastinate demo_django: create book, with its fixes" --exercised I
-          uv run --no-sync python scripts/check_adoption_report.py profiles-dbos.json --contract "DBOS transactional-outbox: place order" --verified I --exercised H J
           uv run --no-sync python scripts/check_adoption_report.py demos/wagtail_tasks/profiles-wagtail.json --contract "wagtail: image and document lifecycle" --contract "wagtail: publishing a page behind a CDN" --exercised I --verified H J
           uv run --no-sync python scripts/check_adoption_report.py demos/wagtail_tasks/profiles-wagtail.json --contract "wagtail: image and document lifecycle" --exercised E
           uv run --no-sync python scripts/check_adoption_report.py demos/wagtail_tasks/profiles-wagtail.json --contract "wagtail: a throttled Cloudflare purge, with its fix" --verified J
@@ -492,12 +556,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: profiles-demos
+          name: profiles-demos-wagtail
           path: |
-            profiles-*.json
-            demos/**/profiles-*.json
-            adopters-*.xml
-            demos/**/adopters-*.xml
+            demos/wagtail_tasks/profiles-*.json
+            demos/wagtail_tasks/adopters-*.xml
           if-no-files-found: error
 
   saleor:
@@ -554,12 +616,14 @@ jobs:
       # One xdist worker per runner CPU. Four workers each migrating their own database took
       # 193 s apiece; migrating once and cloning a copy per worker costs one migration.
       - name: Saleor's test databases, migrated once
+        env:
+          SALEOR_SKIP_SYNC: "1"
         run: demos/saleor_checkout/run.sh --prepare-db 4
-      # The durations are the evidence for the next change to this job's speed. --dist worksteal was
-      # tried: pytest took 75 s and 80 s, inside the 66 to 91 s this step takes with the default on the
-      # same code, as runners vary. No gain was measurable, so the default stays.
+      # Dynamic worksteal prevents multiple ~30 s crash-history tests from stacking on one worker.
       - name: Saleor checkout
-        run: demos/saleor_checkout/run.sh -rxX --due-work-explore=smoke --due-work-verify -n 4 --reuse-db --durations=15 --due-work-check-fixtures --due-work-require-assessed --due-work-profile-report=profiles-saleor.json --junitxml=adopters-saleor.xml
+        env:
+          SALEOR_SKIP_SYNC: "1"
+        run: demos/saleor_checkout/run.sh -rxX --due-work-explore=smoke --due-work-verify -n 4 --dist worksteal --reuse-db --durations=15 --due-work-check-fixtures --due-work-require-assessed --due-work-profile-report=profiles-saleor.json --junitxml=adopters-saleor.xml
 
       - name: Require the promised adopters and executed capabilities
         run: |
@@ -812,7 +876,7 @@ jobs:
 
   validation-gate:
     name: Validation gate
-    needs: [select-tests, ci-contracts, quint, lint, typecheck, core, minimum-models, exploration, django, django-psycopg2, redis, mongodb, aiokafka, prefect, demos, saleor, build, actions, due]
+    needs: [select-tests, ci-contracts, quint, lint, typecheck, core, minimum-models, exploration, django, django-psycopg2, redis, redis-controls, mongodb, aiokafka, prefect, demos, demos-wagtail, saleor, build, actions, due]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -820,4 +884,4 @@ jobs:
         with:
           needs: ${{ toJSON(needs) }}
           lanes: ${{ needs.select-tests.outputs.lanes || '{}' }}
-          lane-jobs: '{"quint":["quint"],"typecheck":["typecheck"],"core":["core"],"minimum-models":["minimum_models"],"exploration":["exploration"],"django":["django"],"django-psycopg2":["django_psycopg2"],"redis":["redis"],"mongodb":["mongodb"],"aiokafka":["aiokafka"],"prefect":["prefect"],"demos":["demos"],"saleor":["saleor"],"build":["package"],"actions":["actions"],"due":["due"]}'
+          lane-jobs: '{"quint":["quint"],"typecheck":["typecheck"],"core":["core"],"minimum-models":["minimum_models"],"exploration":["exploration"],"django":["django"],"django-psycopg2":["django_psycopg2"],"redis":["redis"],"redis-controls":["redis"],"mongodb":["mongodb"],"aiokafka":["aiokafka"],"prefect":["prefect"],"demos":["demos"],"demos-wagtail":["demos"],"saleor":["saleor"],"build":["package"],"actions":["actions"],"due":["due"]}'

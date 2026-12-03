@@ -128,8 +128,8 @@ def execute_reporting_autocommit_write(
     assignment decides: an xid is assigned exactly when the transaction wrote
     (a row lock or an explicit allocation assigns one too, so this can only
     over-count a boundary, never miss one). A literal liveness check skips the probe.
-    On an ordinary psycopg 3 cursor, the SELECT and its server-side check can
-    share one pipeline synchronization. Other
+    On an ordinary psycopg 3 cursor, a single-statement query or write and its
+    server-side check share one pipeline synchronization. Other
     statements report through their command status, which also keeps utility
     statements that refuse a transaction block out of one.
 
@@ -159,13 +159,12 @@ def execute_reporting_autocommit_write(
         is_psycopg3
         and Pipeline.is_supported()
         and not database.info.pipeline_status
-        and keyword == "SELECT"
         and not many
         and ";" not in sql
         and not getattr(context["cursor"].cursor, "name", None)
         and len(connection.execute_wrappers) == 1
     ):
-        # Queue the actual read and its xid observation in the same explicit transaction.
+        # Queue the actual statement and its xid observation in the same explicit transaction.
         # The driver synchronizes once on pipeline exit. COMMIT precedes the crash notification.
         with connection.wrap_database_errors, database.cursor() as probe:
             try:

@@ -27,8 +27,9 @@ on the worker's Redis client, passing ``receiver_breaker=rq_callback_breaker``.
 Helpers import RQ lazily, so importing this module never requires it.
 """
 
+import inspect
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -94,8 +95,22 @@ def worker_pass(
         finally:
             thread = worker.pubsub_thread
             if thread is not None and thread.is_alive():
-                thread.stop()
+                pubsub = getattr(worker, "pubsub", None)
+                if "timeout" in inspect.signature(thread.stop).parameters:
+                    thread.stop(timeout=0)
+                else:
+                    thread.stop()
+                if pubsub is not None:
+                    try:
+                        # Wake the 60s pubsub poll after clearing the stop flag, so the thread exits at once.
+                        pubsub.unsubscribe()
+                    except Exception:
+                        with suppress(Exception):
+                            pubsub.close()
                 thread.join(timeout=1)
+                if pubsub is not None:
+                    with suppress(Exception):
+                        pubsub.close()
 
     return run
 

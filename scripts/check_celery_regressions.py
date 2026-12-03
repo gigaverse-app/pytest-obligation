@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -60,39 +60,48 @@ def probe(stage: str, blind: bool) -> None:
     assert_pinned_process_outcomes(history, delivered=delivered, outcomes={})
 
 
-def _verify_fix(worktree: Path, patch: bytes, number: str, stage: str) -> None:
+@contextmanager
+def _reverted(worktree: Path, patch: bytes) -> Iterator[None]:
+    subprocess.run(["git", "-C", str(worktree), "apply", "--reverse", "-"], input=patch, check=True)
+    try:
+        yield
+    finally:
+        subprocess.run(["git", "-C", str(worktree), "apply", "-"], input=patch, check=True)
+
+
+def _run_probe(env: dict[str, str], stage: str, *, blind: bool = False) -> None:
+    command = [sys.executable, str(Path(__file__).resolve()), "--probe", stage]
+    if blind:
+        command.append("--blind")
+    result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+    assert result.returncode == 0, result.stdout
+
+
+def _probe_env(worktree: Path, env: dict[str, str]) -> dict[str, str]:
+    env.update(
+        {
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": os.pathsep.join((str(worktree), str(ROOT / "package"))),
+        }
+    )
+    return env
+
+
+def _verify_blind(worktree: Path, patch: bytes, number: str, stage: str) -> None:
     with redis_environment() as env:
-        env.update(
-            {
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "PYTHONPATH": os.pathsep.join((str(worktree), str(ROOT / "package"))),
-            }
-        )
-
-        @contextmanager
-        def reverted() -> Iterator[None]:
-            subprocess.run(["git", "-C", str(worktree), "apply", "--reverse", "-"], input=patch, check=True)
-            try:
-                yield
-            finally:
-                subprocess.run(["git", "-C", str(worktree), "apply", "-"], input=patch, check=True)
-
-        def check(*, blind: bool = False) -> None:
-            command = [sys.executable, str(Path(__file__).resolve()), "--probe", stage]
-            if blind:
-                command.append("--blind")
-            result = subprocess.run(
-                command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180
-            )
-            assert result.returncode == 0, result.stdout
-
-        check(blind=True)
-        with reverted():
-            check(blind=True)
+        _probe_env(worktree, env)
+        _run_probe(env, stage, blind=True)
+        with _reverted(worktree, patch):
+            _run_probe(env, stage, blind=True)
         print(f"#{number}: original observer passes both baseline and reverted fix (blind)", flush=True)
+
+
+def _verify_improved(worktree: Path, patch: bytes, number: str, stage: str) -> None:
+    with redis_environment() as env:
+        _probe_env(worktree, env)
         assert_detects_regression(
-            check,
-            regression=reverted,
+            lambda: _run_probe(env, stage),
+            regression=lambda: _reverted(worktree, patch),
             match=re.escape(
                 "these histories no longer leave what the table pins: "
                 + ("died at " if stage == "task_postrun" else "")
@@ -128,17 +137,19 @@ def main() -> None:
             check=True,
         )
         subprocess.run(["git", "-C", str(checkout), "checkout", "--quiet", BASE], check=True)
-        prepared: list[tuple[Path, bytes, str, str]] = []
+        tasks: list[tuple[Callable[[Path, bytes, str, str], None], Path, bytes, str, str]] = []
         for number, commit, source, stage in FIXES:
             patch = subprocess.check_output(["git", "-C", str(checkout), "diff", f"{commit}^", commit, "--", source])
-            worktree = temp_path / f"celery-{number}"
-            subprocess.run(
-                ["git", "-C", str(checkout), "worktree", "add", "--quiet", "--detach", str(worktree), BASE], check=True
-            )
-            prepared.append((worktree, patch, number, stage))
-        with ThreadPoolExecutor(max_workers=len(prepared)) as pool:
+            for kind, runner in (("blind", _verify_blind), ("improved", _verify_improved)):
+                worktree = temp_path / f"celery-{number}-{kind}"
+                subprocess.run(
+                    ["git", "-C", str(checkout), "worktree", "add", "--quiet", "--detach", str(worktree), BASE],
+                    check=True,
+                )
+                tasks.append((runner, worktree, patch, number, stage))
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
             futures = [
-                pool.submit(_verify_fix, worktree, patch, number, stage) for worktree, patch, number, stage in prepared
+                pool.submit(runner, worktree, patch, number, stage) for runner, worktree, patch, number, stage in tasks
             ]
             for future in futures:
                 future.result()
