@@ -1,8 +1,8 @@
 """Run only the tests affected by local edits, using CI-esta's lane graph and pytest-selective.
 
 Plans affected test files against a Git base (default ``HEAD``) plus the live
-working tree, caching the parsed import graph in ``.git/pytest-selective/`` so
-repeat runs plan in ~1–3 seconds, then runs pytest with xdist work-stealing.
+working tree, using CI’s lane rules and cached import graph in ``.test-impact/``.
+An explicit lane rule runs the whole lane. File-only changes can run a subset.
 
 Examples:
     uv run --no-sync python scripts/selective_test.py
@@ -37,45 +37,38 @@ def _selector_requirement() -> str:
     ).strip()
 
 
-def _plan_in_selector_env(base: str, lanes: list[str], *, working_tree: bool) -> dict[str, dict[str, Any]]:
+def _plan_in_selector_env(
+    base: str, lanes: list[str], *, working_tree: bool, full: bool = False
+) -> dict[str, dict[str, Any]]:
     """Compute affected test files per lane using CI-esta and pytest-selective."""
     lane_inference = importlib.import_module("ci_esta.testing.lane_inference")
-    impact_graph = importlib.import_module("pytest_selective.impact_graph")
-    impact_selection = importlib.import_module("pytest_selective.impact_selection")
+    planner = importlib.import_module("ci_esta.testing.work_plan")
     wt = importlib.import_module("pytest_selective.working_tree")
 
-    head = wt.snapshot_working_tree(ROOT) if working_tree else "HEAD"
+    head = wt.snapshot_working_tree(ROOT) if working_tree and not full else "HEAD"
     resolved = lane_inference.resolve(ROOT, base, head, ROOT / LANE_FILE)
-    cache_rel = impact_graph.git(ROOT, "rev-parse", "--git-path", "pytest-selective/cache.sqlite3").decode().strip()
-    cache = impact_graph.GraphCache(ROOT / cache_rel)
-
+    decision = planner.plan_work(ROOT, resolved.config, base, head, full=full, rules=resolved.rules)
     plans: dict[str, dict[str, Any]] = {}
     for lane_name in lanes:
         lane = resolved.config.lanes.get(lane_name)
         if lane is None or not lane.roots:
             raise ValueError(f"Unknown or unrooted lane: {lane_name!r}")
-        lane_config = resolved.config.graph.model_copy(update={"test_roots": lane.roots})
-        report = impact_selection.affected(
-            ROOT,
-            base,
-            head,
-            lane_config,
-            cache,
-            dependency_token=os.environ.get("IMPACT_DEPENDENCY_TOKEN") or None,
-        )
+        files = [path for path in decision.selected if lane.contains_test(path)]
+        # Narrow only when every reason comes from the files we will execute.
+        # A workflow/environment change can require the lane even alongside an affected test.
+        file_reasons = {f"affected test: {path}" for path in files}
+        whole_lane = decision.lanes[lane_name] and (not files or set(decision.lane_reasons[lane_name]) != file_reasons)
         plans[lane_name] = {
-            "mode": report.mode,
-            "total_files": report.total_files,
-            "selected": list(lane.roots) if report.mode == "full" else list(report.selected),
-            "roots": list(lane.roots),
+            "mode": "full" if whole_lane else "selected",
+            "selected": list(lane.roots) if whole_lane else files if decision.lanes[lane_name] else [],
         }
     return plans
 
 
-def _plan(base: str, lanes: list[str], *, working_tree: bool) -> dict[str, dict[str, Any]]:
+def _plan(base: str, lanes: list[str], *, working_tree: bool, full: bool = False) -> dict[str, dict[str, Any]]:
     """Run the planner, hopping into a cached uv selector environment if needed."""
     try:
-        return _plan_in_selector_env(base, lanes, working_tree=working_tree)
+        return _plan_in_selector_env(base, lanes, working_tree=working_tree, full=full)
     except ModuleNotFoundError:
         pass
     cmd = [
@@ -87,6 +80,7 @@ def _plan(base: str, lanes: list[str], *, working_tree: bool) -> dict[str, dict[
         "python",
         str(Path(__file__).resolve()),
         "--_plan-json",
+        *(["--full"] if full else []),
         "--base",
         base,
         *(["--no-working-tree"] if not working_tree else []),
@@ -135,7 +129,9 @@ def main(argv: list[str] | None = None) -> int:
 
     lanes = args.lane or (["core", "django"] if os.environ.get("PGDATABASE") else ["core"])
     if args._plan_json:
-        print(json.dumps(_plan_in_selector_env(args.base, lanes, working_tree=not args.no_working_tree)))
+        print(
+            json.dumps(_plan_in_selector_env(args.base, lanes, working_tree=not args.no_working_tree, full=args.full))
+        )
         return 0
 
     extra_args = list(args.pytest_args)
@@ -143,23 +139,18 @@ def main(argv: list[str] | None = None) -> int:
         extra_args = extra_args[1:]
 
     started = time.perf_counter()
-    plans = _plan(args.base, lanes, working_tree=not args.no_working_tree)
+    plans = _plan(args.base, lanes, working_tree=not args.no_working_tree, full=args.full)
     elapsed = time.perf_counter() - started
-    if args.full:
-        for lane in lanes:
-            plans[lane]["mode"] = "full"
-            plans[lane]["selected"] = plans[lane]["roots"]
-    else:
-        print(f"Planned {', '.join(lanes)} in {elapsed:.2f}s (base={args.base})", flush=True)
+    print(f"Planned {', '.join(lanes)} in {elapsed:.2f}s (base={args.base})", flush=True)
 
     exit_code = 0
     for lane in lanes:
         plan = plans[lane]
         selected: list[str] = list(plan["selected"])
         if not selected:
-            print(f"[{lane}] 0 of {plan['total_files']} test files affected; skipped.", flush=True)
+            print(f"[{lane}] No affected test files; skipped.", flush=True)
             continue
-        label = "full lane" if plan["mode"] == "full" else f"{len(selected)} of {plan['total_files']} test files"
+        label = "full lane" if plan["mode"] == "full" else f"{len(selected)} selected test files"
         cmd = _pytest_command(lane, selected, extra_args, full=plan["mode"] == "full")
         print(f"[{lane}] Running {label}: {' '.join(cmd)}", flush=True)
         if args.dry_run:
