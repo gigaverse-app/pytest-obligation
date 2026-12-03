@@ -57,6 +57,14 @@ def _backend_pid(using: str) -> int:
         return int(row[0])
 
 
+def _join_worker(thread: threading.Thread, wrappers: list[BaseDatabaseWrapper], timeout: float) -> None:
+    thread.join(timeout=timeout)
+    if thread.is_alive():
+        end_stalled_worker_sessions(wrappers)
+        thread.join(timeout=2.0)
+        raise TimeoutError(f"database worker did not finish within {timeout}s")
+
+
 def probe_lock_wait_freshness(
     lock_and_mutate: Callable[[], object],
     waiter: Callable[[], ResultT],
@@ -80,7 +88,7 @@ def probe_lock_wait_freshness(
     """
     require_postgresql(using, "the lock-wait freshness probe", "it inspects pg_blocking_pids()")
     database = connections[using]
-    assert not database.in_atomic_block, (
+    assert database.get_autocommit() and not database.in_atomic_block, (
         "probe_lock_wait_freshness must run outside an enclosing transaction.atomic() block "
         "(use @pytest.mark.django_db(transaction=True)) so the holder transaction can really commit"
     )
@@ -97,11 +105,12 @@ def probe_lock_wait_freshness(
         timeout_ms = max(int(timeout * 1000), 1000)
         try:
             with database_worker_connection(
+                using=using,
                 statement_timeout_ms=timeout_ms,
                 lock_timeout_ms=timeout_ms,
                 idle_in_transaction_timeout_ms=timeout_ms,
             ):
-                waiter_wrapper.append(worker_connection_wrapper())
+                waiter_wrapper.append(worker_connection_wrapper(using))
                 waiter_pid.append(_backend_pid(using))
                 pid_ready.set()
                 waiter_result.append(waiter())
@@ -113,28 +122,26 @@ def probe_lock_wait_freshness(
 
     blocked = False
     thread = threading.Thread(target=run_waiter, daemon=True)
-    with transaction.atomic(using=using):
-        holder_pid = _backend_pid(using)
-        lock_and_mutate()
-        thread.start()
-        assert pid_ready.wait(timeout=timeout), "waiter thread never acquired a database connection"
-        if waiter_pid:
-            target_pid = waiter_pid[0]
-            deadline = time.monotonic() + timeout
-            with database.cursor() as cursor:
-                while time.monotonic() < deadline and not waiter_done.is_set():
-                    cursor.execute("SELECT %s = ANY(pg_blocking_pids(%s))", [holder_pid, target_pid])
-                    row = cursor.fetchone()
-                    if row is not None and row[0]:
-                        blocked = True
-                        break
-                    time.sleep(0.005)
-    # Holder transaction just committed here; waiter wakes up with its statement snapshot.
-    thread.join(timeout=timeout)
-    if thread.is_alive():
-        end_stalled_worker_sessions(waiter_wrapper)
-        thread.join(timeout=2.0)
-        raise TimeoutError(f"waiter thread did not finish within {timeout}s after holder committed")
+    try:
+        with transaction.atomic(using=using):
+            holder_pid = _backend_pid(using)
+            lock_and_mutate()
+            thread.start()
+            assert pid_ready.wait(timeout=timeout), "waiter thread never acquired a database connection"
+            if waiter_pid:
+                target_pid = waiter_pid[0]
+                deadline = time.monotonic() + timeout
+                with database.cursor() as cursor:
+                    while time.monotonic() < deadline and not waiter_done.is_set():
+                        cursor.execute("SELECT %s = ANY(pg_blocking_pids(%s))", [holder_pid, target_pid])
+                        row = cursor.fetchone()
+                        if row is not None and row[0]:
+                            blocked = True
+                            break
+                        time.sleep(0.005)
+    finally:
+        if thread.ident is not None:
+            _join_worker(thread, waiter_wrapper, timeout)
     if waiter_error:
         raise waiter_error[0]
     if require_block:
@@ -163,7 +170,7 @@ def probe_concurrent_column_edit(
     control if ``transition`` never reaches ``seam`` ``on_call`` times.
     """
     require_postgresql(using, "the concurrent column-edit probe", "it commits on a concurrent worker connection")
-    assert not connections[using].in_atomic_block, (
+    assert connections[using].get_autocommit() and not connections[using].in_atomic_block, (
         "probe_concurrent_column_edit must run outside an enclosing transaction.atomic() block "
         "(use @pytest.mark.django_db(transaction=True)) so the second connection can see and commit rows"
     )
@@ -182,22 +189,19 @@ def probe_concurrent_column_edit(
             timeout_ms = max(int(timeout * 1000), 1000)
             try:
                 with database_worker_connection(
+                    using=using,
                     statement_timeout_ms=timeout_ms,
                     lock_timeout_ms=timeout_ms,
                     idle_in_transaction_timeout_ms=timeout_ms,
                 ):
-                    worker_wrappers.append(worker_connection_wrapper())
+                    worker_wrappers.append(worker_connection_wrapper(using))
                     concurrent_edit()
             except BaseException as exc:  # noqa: BLE001
                 error.append(exc)
 
         thread = threading.Thread(target=worker, daemon=True)
         thread.start()
-        thread.join(timeout=timeout)
-        if thread.is_alive():
-            end_stalled_worker_sessions(worker_wrappers)
-            thread.join(timeout=2.0)
-            raise TimeoutError(f"concurrent_edit did not finish within {timeout}s (likely blocked on a lock)")
+        _join_worker(thread, worker_wrappers, timeout)
         if error:
             edit_error.append(error[0])
             raise error[0]

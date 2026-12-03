@@ -162,3 +162,22 @@ def test_concurrent_column_edit_fails_positive_control_when_seam_is_unreached(mv
             lambda: None,
             lambda: None,
         )
+
+
+def test_lock_wait_worker_uses_deadlines_on_requested_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    from django.db import connections
+
+    alias = "mvcc_worker_alias"
+    monkeypatch.setitem(connections.databases, alias, dict(connection.settings_dict))
+    try:
+
+        def waiter() -> str:
+            with connections[alias].cursor() as cursor:
+                cursor.execute("SHOW statement_timeout")
+                return cursor.fetchone()[0]
+
+        observed = probe_lock_wait_freshness(lambda: None, waiter, using=alias, timeout=1, require_block=False)
+        assert observed.value == "1s"
+    finally:
+        connections[alias].close()
+        del connections[alias]

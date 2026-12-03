@@ -40,7 +40,7 @@ import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
-from django.db import DEFAULT_DB_ALIAS, connection, connections
+from django.db import DEFAULT_DB_ALIAS, connections
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.postgresql.psycopg_any import is_psycopg3
 
@@ -48,6 +48,7 @@ from django.db.backends.postgresql.psycopg_any import is_psycopg3
 @contextmanager
 def database_worker_connection(
     *,
+    using: str = DEFAULT_DB_ALIAS,
     statement_timeout_ms: int = 15_000,
     lock_timeout_ms: int | None = None,
     idle_in_transaction_timeout_ms: int | None = None,
@@ -61,6 +62,7 @@ def database_worker_connection(
     assert statement_timeout_ms > 0, "worker SQL must have a finite deadline"
     for bound in (lock_timeout_ms, idle_in_transaction_timeout_ms):
         assert bound is None or bound > 0, "a lock or idle-transaction bound must be positive (0 disables it)"
+    connection = connections[using]
     previous = connection.settings_dict
     if connection.vendor == "postgresql":
         named = {
@@ -91,19 +93,18 @@ def end_stalled_worker_sessions(workers: Iterable[BaseDatabaseWrapper]) -> list[
     them. Reading ``backend_pid`` asks libpq for the process id it already knows;
     it sends nothing on the worker's connection. Returns the terminated pids.
     """
-    pids = [
-        (worker.connection.info.backend_pid if is_psycopg3 else worker.connection.get_backend_pid())
-        for worker in workers
-        if worker.vendor == "postgresql" and worker.connection is not None
-    ]
-    if pids:
-        with connection.cursor() as cursor:
-            for pid in pids:
-                # Waits up to a second for the backend to exit, so its locks are gone on return.
-                cursor.execute("SELECT pg_terminate_backend(%s, 1000)", [pid])
+    pids = []
+    for worker in workers:
+        raw = worker.connection
+        if worker.vendor != "postgresql" or raw is None:
+            continue
+        pid = raw.info.backend_pid if is_psycopg3 else raw.get_backend_pid()
+        with connections[worker.alias].cursor() as cursor:
+            cursor.execute("SELECT pg_terminate_backend(%s, 1000)", [pid])
+        pids.append(pid)
     return pids
 
 
-def worker_connection_wrapper() -> BaseDatabaseWrapper:
-    """This thread's default connection wrapper; ``connection`` is a proxy that resolves per accessing thread."""
-    return connections[DEFAULT_DB_ALIAS]
+def worker_connection_wrapper(using: str = DEFAULT_DB_ALIAS) -> BaseDatabaseWrapper:
+    """This thread's connection wrapper for the selected alias; ``connection`` is a proxy that resolves per accessing thread."""
+    return connections[using]
