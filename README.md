@@ -183,6 +183,7 @@ Open your application in Claude Code or Codex and ask:
 | Inspect transaction and schedule policy | [Handoff coverage](package/docs/coverage.md), [source-policy APIs and examples](package/docs/source-policies.md) |
 | Understand recovery and outcome evidence | [Recovery edge cases](package/docs/recovery-edge-cases.md), [what a green result means](package/docs/what-a-green-result-means.md) |
 | Enforce known gaps and selection completeness | [Debt baseline](package/docs/debt-baseline.md), [selection completeness](package/docs/selection-completeness.md) |
+| Hold a path's database round trips to a baseline | [Cost contracts](package/docs/cost-contracts.md) |
 | Probe another project | [Upstream playbook](docs/upstream-playbook.md), [framework integrations](package/docs/integrations.md) |
 | Replace the backend harness | [Completed port and ownership map](package/docs/backend-harness-port.md) |
 | Edit the library inside an adopter checkout | [Package ownership and subtree development](package/docs/development.md) |
@@ -196,7 +197,7 @@ Alpha; the public API may change before 1.0. [Architecture](package/docs/archite
 [![CI measured by CI-esta](https://img.shields.io/badge/CI_measured_by-CI--esta-EA580C?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI%2BPHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTUiIGZpbGw9IiNFQTU4MEMiLz48cGF0aCBkPSJNMTUgMzRsMTEgMTEgMjAtMjIiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSI3IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz48cGF0aCBkPSJNNDYgN2gxMGwtMTAgMTBoMTAiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIzLjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjwvc3ZnPg%3D%3D)](https://github.com/gigaverse-app/ci-esta)
 [![Tests selected by pytest-selective](https://img.shields.io/badge/tests_selected_by-pytest--selective-2563EB)](https://github.com/gigaverse-app/pytest-selective)
 
-<sub>Pull requests run only the [test lanes](.github/test-lanes.json) a change can
+<sub>Pull requests run only the [test lanes](docs/ci.md) a change can
 affect: a package README edit skips every live framework lane. Every run gets a
 CI-esta [timing report](.github/workflows/observe-ci.yml).</sub>
 
@@ -204,3 +205,176 @@ CI-esta [timing report](.github/workflows/observe-ci.yml).</sub>
 
 See the [CI toolkit integration](docs/ci-toolkit.md) for lane selection, validated
 environment caches, required gates and real dependency critical-path reports.
+
+### Behavior checked against models
+
+Report merging, cost-baseline retirement and profile B's reference owner are each checked against a
+[Quint](https://quint.sh) model on every relevant pull request: generated histories are replayed
+through the real code, and deliberately planted bugs must be caught.
+[The contracts, what they model and the bugs they found](contracts/README.md).
+
+<!-- pytest-quint-connect:start -->
+<!-- pytest-quint-connect:contracts cost-baseline,fenced-lease,report-merge -->
+<a href="https://github.com/gigaverse-app/pytest-quint-connect#impact"><picture><source media="(prefers-color-scheme: dark)" srcset="https://pytest-quint-connect-counter.gigaverse-oss.workers.dev/v1/sign.svg?key=eb2a2dd1d87695cae7c70267ac665e69d35510ca2ee36ffa3b8ee4d86dc37ea4&amp;name=gigaverse-app%2Fpytest-obligation&amp;theme=dark"><img alt="What pytest-quint-connect&#x27;s contracts caught in gigaverse-app/pytest-obligation&#x27;s pull requests" src="https://pytest-quint-connect-counter.gigaverse-oss.workers.dev/v1/sign.svg?key=eb2a2dd1d87695cae7c70267ac665e69d35510ca2ee36ffa3b8ee4d86dc37ea4&amp;name=gigaverse-app%2Fpytest-obligation" width="100%"></picture></a>
+
+<a href="https://github.com/gigaverse-app/pytest-quint-connect" title="Mutants are planted fake bugs: deliberately broken copies of the code, used only during this test run. Each must make some history diverge, proving the tests are meaningful: they would notice that kind of bug"><img alt="Quint contracts: 3 contracts passed · 70 histories · 9/9 mutants caught" src="https://img.shields.io/badge/Quint_contracts-3_contracts_passed_%C2%B7_70_histories_%C2%B7_9%2F9_mutants_caught-brightgreen"></a>
+
+<details>
+<summary>✅ 3 contracts · 82/82 cases · 9/9 mutants caught · 70 histories</summary>
+
+| | <img width="2000" height="1" align="right" alt="">Contract | Cases passed | [Mutants caught](https://github.com/gigaverse-app/pytest-quint-connect/blob/main/docs/why.md#proof-that-the-tests-can-fail "Mutants are planted fake bugs: deliberately broken copies of the code, used only during this test run. Each must make some history diverge, proving the tests are meaningful: they would notice that kind of bug") |
+| :-: | :-- | --: | --: |
+| ✅ | `cost-baseline` `pytest_obligation/_cost_plugin/cost_baseline/test_cost_baseline_contract.py::test_cost_baseline`<br><sub>26 histories (10 witnesses, 16 samples, seed 1) · every action covered · Quint 0.33.1</sub> | 30/30 | 3/3 |
+| ✅ | `fenced-lease` `pytest_obligation/references/in_memory/fenced_lease/test_fenced_lease_contract.py::test_fenced_lease`<br><sub>23 histories (5 witnesses, 18 samples, seed 20261108) · every action covered · Quint 0.33.1</sub> | 27/27 | 3/3 |
+| ✅ | `report-merge` `pytest_obligation/profiles/reporting/report_merge/test_report_merge_contract.py::test_report_merge`<br><sub>21 histories (5 witnesses, 16 samples, seed 20261107) · every action covered · Quint 0.33.1</sub> | 25/25 | 3/3 |
+
+</details>
+
+<details>
+<summary>🐞 3 real bugs found by these contracts</summary>
+
+| Contract | <img width="2000" height="1" align="right" alt="">Bug | Fixed in | Regression test |
+| :-- | :-- | :-- | :-- |
+| `cost-baseline` | Running with OBLIGATION_COST_BASELINE=update after an incomplete run (failed collection, deselection, early exit, failure, collect-only or xdist) deleted every baseline entry that run did not measure<br><sub>found by the historical audit model (audit.qnt, pinned to 389c5bb): baselineDeletionWitnessTest reaches the deletion after a collection error · mutant `shipped-389c5bb` reintroduces it: 22 of 26 histories diverge</sub> | #208 | <sub>`package/tests/core/test_costs.py`<br>`::test_incomplete_update_does_not_retire_unmeasured_contracts`</sub> |
+| `fenced-lease` | Profile B's reference owner kept a reaped owner's token valid until the next claim, so that owner could still renew a READY row or write it to RETRYABLE, where no claim or reaper reaches it; the profile's stale-token proofs never tried the token in that window<br><sub>found by a state-machine audit of the references, confirmed by replaying claim, expire, reclaim and a late write against the real InMemoryOwner · mutant `shipped-9aa6ff2` reintroduces it: 5 of 23 histories diverge</sub> | #217 | <sub>`package/tests/core/profiles/test_bounded_ownership.py`<br>`::test_a_reaped_owner_cannot_touch_the_row_before_it_is_claimed_again`</sub> |
+| `report-merge` | A rejected report shard leaked its earlier cases and new suites into the combined report, which then showed that refused evidence as available<br><sub>found by the historical audit model (audit.qnt, pinned to 389c5bb): its partialPromotionWitnessTest reaches the leak · mutant `shipped-389c5bb` reintroduces it: 16 of 21 histories diverge</sub> | #210 | <sub>`package/tests/core/test_profile_coverage.py`<br>`::test_rejected_shard_cannot_promote_or_mutate_any_prior_evidence`</sub> |
+
+</details>
+
+<details>
+<summary>🧪 9 mutants (planted fake bugs), all caught</summary>
+
+| Contract | [Mutant](https://github.com/gigaverse-app/pytest-quint-connect/blob/main/docs/why.md#proof-that-the-tests-can-fail "Mutants are planted fake bugs: deliberately broken copies of the code, used only during this test run. Each must make some history diverge, proving the tests are meaningful: they would notice that kind of bug") | <img width="2000" height="1" align="right" alt="">What it breaks | Caught by | At |
+| :-- | :-- | :-- | :-- | :-- |
+| `cost-baseline` | `shipped-389c5bb` | The exact CostCompleteness.pytest_sessionfinish shipped at 389c5bb, before the fix: update mode prunes every unmeasured entry at session end, even after a failed collection, filter or crash<br><sub>reintroduces a real bug found earlier</sub> | `witness-failedCollectionPreservesTest` | state 2, after `finishUpdate(collected=0, status=2)` |
+| `cost-baseline` | `ignore-deselection` | Deselected tests are not recorded as incomplete, so a filtered run can retire entries its deselected tests would have measured | `witness-skippedRunPreservesTest` | state 2, after `finishUpdate(collected=1, status=0)` |
+| `cost-baseline` | `disable-retirement` | Pruning never happens, so a complete run cannot retire a contract no test measures any more | `witness-retirementControlTest` | state 2, after `finishUpdate(collected=1, status=0)` |
+| `fenced-lease` | `shipped-9aa6ff2` | The exact InMemoryOwner re-arm methods shipped at 9aa6ff2, before the fix: the row returns to READY but keeps the previous owner's token, which can still write or renew it<br><sub>reintroduces a real bug found earlier</sub> | `witness-reapedOwnerCannotWriteTest` | state 4, after `write(token='last')` |
+| `fenced-lease` | `reaper-ignores-lease` | The reaper re-arms any claimed row, taking it from an owner whose lease is still live | `witness-reapedOwnerCannotWriteTest` | state 3, after `reclaim(token='')` |
+| `fenced-lease` | `unfenced-renewal` | renew_lease ignores the token, so a dead owner can keep a lease alive | `witness-reapedOwnerCannotRenewTest` | state 4, after `renew(token='last')` |
+| `report-merge` | `shipped-389c5bb` | The exact merge_reports shipped at 389c5bb, before the fix: it writes a shard's earlier cases and new suites into the report before a later mismatch rejects the shard<br><sub>reintroduces a real bug found earlier</sub> | `witness-repeatedLateRejectionTest` | state 1, after `reject(location='later-suite', mismatch='family', payload='passed')` |
+| `report-merge` | `incremental-admission` | Today's merge_reports with its commit loop moved back inside validation, so the same bug returns even after other edits to the function | `witness-repeatedLateRejectionTest` | state 1, after `reject(location='later-suite', mismatch='family', payload='passed')` |
+| `report-merge` | `replace-case-identity` | After a compatible merge, a retained case is swapped for an equal copy, so code holding the old object stops seeing new evidence | `witness-compatibleRepeatedEvidenceTest` | state 1, after `merge(location='later-suite', mismatch='', payload='passed')` |
+
+</details>
+
+<details open>
+<summary>What <code>cost-baseline</code> says</summary>
+
+**Actions**, and the code each one drives:
+
+- `init`: Create actual pytest Config/Session, CostCompleteness, and two-entry baseline file.
+- `collectionError`: CostCompleteness.pytest_collectreport with actual failed pytest.CollectReport.
+- `skipOrDeselect`: Passed pytest.TestReport phases followed by pytest_deselected with a pytest.Item.
+- `earlySuccessfulExit`: One actual completed TestReport sequence; finish input says two collected tests.
+- `testFailure`: Actual failed call report and passed teardown; final TESTS_FAILED status.
+- `collectOnly`: Instantiate CostCompleteness with Config.option.collectonly.
+- `distributedRun`: Instantiate with Config.option.numprocesses=2; actual measured TestReport sequence.
+- `setupOnly`: Instantiate with Config.option.setuponly; actual setup and teardown TestReports with no call report.
+- `lastFailed`: Instantiate with Config.option.lf; actual measured TestReport sequence, as for the one file --lf kept.
+- `completeRun`: Actual passed TestReport sequence with obligation_cost_contract property.
+- `emptyCollection`: No report; final NO_TESTS_COLLECTED status.
+- `finishUpdate`: Call real CostCompleteness.pytest_sessionfinish with actual pytest.Session inputs.
+- `inspect`: Observe baseline via load_cost_baseline and real plugin visited/finished/passed_calls fields; no repeated hook.
+
+**Invariant** `incompletePreservesBaseline`, checked while sampling histories.
+
+**Witnesses**, scenarios replayed exactly as written: `failedCollectionPreservesTest`, `skippedRunPreservesTest`, `earlyExitPreservesTest`, `failurePreservesTest`, `collectionOnlyPreservesTest`, `distributedRunPreservesTest`, `setupOnlyPreservesTest`, `lastFailedPreservesTest`, `retirementControlTest`, `emptyRetirementControlTest`.
+
+**Bounds**: seed `1` · max_samples `64` · max_steps `6` · n_traces `16`.
+
+**Witness `failedCollectionPreservesTest`, step by step**: the observation the model starts from, then what it expects each action to change.
+
+| State | Action | Model expects |
+| --: | :-- | :-- |
+| `0` | `init(collected=0, status=0)` | `{ baseline: Set("required", "retired"), finished: 0, passedCalls: 0, visited: Set() }` |
+| `1` | `collectionError(collected=0, status=2)` | unchanged |
+| `2` | `finishUpdate(collected=0, status=2)` | unchanged |
+| `3` | `inspect(collected=0, status=2)` | unchanged |
+
+</details>
+
+<details open>
+<summary>What <code>fenced-lease</code> says</summary>
+
+**Actions**, and the code each one drives:
+
+- `init`: A fresh InMemoryOwner and one claimable row
+- `claim`: InMemoryOwner.claim(); the returned token is remembered as the last issued
+- `expire`: InMemoryOwner.expire_lease(row): the owner stopped renewing
+- `reclaim`: InMemoryOwner.reclaim_stalled(row): the reaper
+- `write`: InMemoryOwner.fenced_write(row, token) with the last or previous issued token
+- `retry`: InMemoryOwner.fenced_retry(row, token) with the last or previous issued token
+- `release`: InMemoryOwner.release_unchanged(row, token) with the last or previous issued token
+- `renew`: InMemoryOwner.renew_lease(row, token) with the last or previous issued token
+- `inspect`: Read InMemoryOwner.observe(row) without changing it
+
+**Invariant** `contract`, checked while sampling histories.
+
+**Witnesses**, scenarios replayed exactly as written: `reapedOwnerCannotWriteTest`, `reapedOwnerCannotRenewTest`, `supersededOwnerCannotWriteTest`, `currentOwnerWritesTest`, `liveLeaseBlocksReclaimTest`.
+
+**Bounds**: seed `20261108` · max_samples `200` · max_steps `8` · n_traces `18`.
+
+**Witness `reapedOwnerCannotWriteTest`, step by step**: the observation the model starts from, then what it expects each action to change.
+
+| State | Action | Model expects |
+| --: | :-- | :-- |
+| `0` | `init(token='')` | `{ accepted: false, lease: "none", state: "READY" }` |
+| `1` | `claim(token='')` | `accepted: false → true`<br>`lease: "none" → "live"`<br>`state: "READY" → "CLAIMED"` |
+| `2` | `expire(token='')` | `accepted: true → false`<br>`lease: "live" → "expired"` |
+| `3` | `reclaim(token='')` | `accepted: false → true`<br>`state: "CLAIMED" → "READY"` |
+| `4` | `write(token='last')` | `accepted: true → false` |
+| `5` | `inspect(token='')` | unchanged |
+
+</details>
+
+<details open>
+<summary>What <code>report-merge</code> says</summary>
+
+**Actions**, and the code each one drives:
+
+- `init`: Construct real SuiteCoverage / ProfileCoverage / CaseEvidence fixtures; no production merge guard patched
+- `merge`: profiles.reporting.merge_reports(target, compatible shard), direct call
+- `reject`: profiles.reporting.merge_reports(target, shard with indicated late mismatch), observe actual AssertionError and state
+- `inspect`: SuiteCoverage.verified, CaseEvidence.outcomes and retained object references read without mutation
+
+**Invariant** `contract`, checked while sampling histories.
+
+**Witnesses**, scenarios replayed exactly as written: `repeatedLateRejectionTest`, `compatibleRepeatedEvidenceTest`, `lateRejectionRetainsPriorSuccessTest`, `failedRepeatCannotBecomeVerifiedTest`, `interruptedRepeatRevokesSuccessTest`.
+
+**Bounds**: seed `20261107` · max_samples `150` · max_steps `6` · n_traces `16`.
+
+**Witness `repeatedLateRejectionTest`, step by step**: the observation the model starts from, then what it expects each action to change.
+
+| State | Action | Model expects |
+| --: | :-- | :-- |
+| `0` | `init(location='', mismatch='', payload='')` | `{ extraExists: false, extraFirst: { bad: false, call: 0, collected: false, durationTicks: 0, failureCount: 0, selected: false, setup: 0, teardown: 0 }, extraSecond: { bad: false, call: 0, collected: false, durationTicks: 0, failureCount: 0, selected: false, setup: 0, teardown: 0 }, extraVerified: false, identityRetained: true, laterFirst: { bad: false, call: 0, collected: false, durationTicks: 0, failureCount: 0, selected: false, setup: 0, teardown: 0 }, laterSecond: { bad: false, call: 1, collected: true, durationTicks: 3, failureCount: 0, selected: true, setup: 1, teardown: 1 }, laterVerifi…` |
+| `1` | `reject(location='later-suite', mismatch='family', payload='passed')` | `rejected: false → true` |
+| `2` | `reject(location='later-suite', mismatch='debt', payload='passed')` | unchanged |
+| `3` | `reject(location='same-suite', mismatch='declaration', payload='passed')` | unchanged |
+| `4` | `inspect(location='', mismatch='', payload='')` | unchanged |
+
+</details>
+
+<sub>Generated by [pytest-quint-connect](https://github.com/gigaverse-app/pytest-quint-connect) from contract receipts; [what a passing run proves](https://github.com/gigaverse-app/pytest-quint-connect/blob/main/docs/limits.md).</sub>
+<!-- pytest-quint-connect:end -->
+
+### Duplicates kept out
+
+The local hooks and required PR check prevent new copies; the weekly audit records progress against the
+accepted backlog. [Contributor setup and cleanup workflow](CONTRIBUTING.md#duplication).
+
+<!-- dry-lint-progress:start -->
+<a href="https://github.com/gigaverse-app/dry-lint"><picture><source media="(prefers-color-scheme: dark)" srcset="https://dry-lint-counter.gigaverse-oss.workers.dev/v1/sign.svg?theme=dark&amp;key=eb2a2dd1d87695cae7c70267ac665e69d35510ca2ee36ffa3b8ee4d86dc37ea4&amp;name=gigaverse-app%2Fpytest-obligation&amp;cleaned=39&amp;remaining=0&amp;dismissed=1"><img alt="dry-lint in gigaverse-app/pytest-obligation: new duplicates kept out of its pull requests, 39 old duplicates cleaned up, 0 remaining" src="https://dry-lint-counter.gigaverse-oss.workers.dev/v1/sign.svg?key=eb2a2dd1d87695cae7c70267ac665e69d35510ca2ee36ffa3b8ee4d86dc37ea4&amp;name=gigaverse-app%2Fpytest-obligation&amp;cleaned=39&amp;remaining=0&amp;dismissed=1" width="100%"></picture></a>
+
+**Reviewed duplication debt** · Counts from the committed baselines.
+
+| Accepted pairs | Remaining | Retired | Dismissed |
+| :-- | --: | --: | --: |
+| Functions | 0 | 39 | 1 |
+| Models | Not initialized | — | — |
+
+[Accepted backlog](.dry-lint/baseline.json) · [Weekly audit](https://github.com/gigaverse-app/pytest-obligation/actions/workflows/dry-lint-audit.yml)
+
+Retired means a side was removed, or (functions only) the judge now finds the pair separate. It is not a count of refactors. Dismissals stay separate; an uninitialized model baseline is unknown.
+<!-- dry-lint-progress:end -->

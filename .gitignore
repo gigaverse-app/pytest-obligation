@@ -14,3 +14,10 @@ profiles-*.json
 # Built documentation
 /site/
 /.venv-docs/
+
+# Maintained Quint tool cache and replay evidence
+/.artifacts/
+/contracts/.artifacts/
+
+# pytest-selective's local import-graph cache
+.test-impact/
