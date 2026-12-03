@@ -35,7 +35,7 @@ opposite orders, which deadlock only under concurrency.
 
 import functools
 from collections.abc import Callable, Collection, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
 from pytest_obligation.host import ConnectionCleanup, Host, PublicationBreaker, ReceiverBreaker
@@ -102,18 +102,6 @@ def _commit_scope() -> Iterator[None]:
         yield
 
 
-@contextmanager
-def _seeding_scope() -> Iterator[None]:
-    """Batch bulk row seeding into one database transaction when running in autocommit."""
-    from django.db import connection, transaction
-
-    if connection.in_atomic_block:
-        yield
-        return
-    with transaction.atomic():
-        yield
-
-
 def django_host(
     production_packages: Collection[str],
     *,
@@ -126,9 +114,14 @@ def django_host(
     handoff_runner: Callable[[Callable[[], object]], None] | None = None,
     stop_exception: type[Exception] | None = None,
     serialized_rollback: bool = False,
+    seeding_scope: Callable[[], AbstractContextManager[Any]] = nullcontext,
 ) -> Host:
     """
     A host for a Django project whose own code lives in ``production_packages``.
+
+    Bulk proof setup preserves each factory's transaction boundaries by default.
+    Pass ``seeding_scope=transaction.atomic`` only for factories that allow batching
+    and need neither independent commits nor on-commit visibility between rows.
 
     ``serialized_rollback`` is for a project whose migrations seed rows its code
     needs, as a CMS's root page, default site or root collection: every case that
@@ -174,7 +167,7 @@ def django_host(
         handoff_runner=handoff_runner,
         stop_exception=stop_exception,
         commit_scope=_commit_scope,
-        seeding_scope=_seeding_scope,
+        seeding_scope=seeding_scope,
     )
 
 
