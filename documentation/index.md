@@ -65,7 +65,9 @@ path actually fails the proof.
 This is the actual SQLite example's report rendered locally. All 191 recorded
 contract checks passed, but the application deliberately declines guarantees it
 does not implement, so the report still asks for review. Counts describe this
-example snapshot, not a fixed API promise. [Read and publish the report](../package/docs/github-action-report.md).
+example snapshot, not a fixed API promise. [Read and publish the report](../package/docs/github-action-report.md),
+or see how adversarial contracts and two-way cost ratchets unlocked bare-metal
+SQL optimization in [Verification is all you need](../docs/verification-is-all-you-need.md).
 
 ## Related tools and support
 

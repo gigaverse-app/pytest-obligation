@@ -39,7 +39,9 @@ for automatic discovery, test selection, reports, and configuration.
 
 Coming from distributed systems and familiar with Jepsen? pytest-obligation
 brings a similar approach to your application's workflows. Read
-[Jepsen-style fault testing for application work](package/docs/jepsen-analogy.md).
+[Jepsen-style fault testing for application work](package/docs/jepsen-analogy.md)
+and the production optimization case study,
+[Verification is all you need](docs/verification-is-all-you-need.md).
 
 ## What it finds
 
