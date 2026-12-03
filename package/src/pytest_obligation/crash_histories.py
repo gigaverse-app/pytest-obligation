@@ -589,15 +589,21 @@ def _seam_hook(
 ) -> Iterator[None]:
     """The descriptor is process-wide. Only calls in the transition's context are evidence."""
     active = ContextVar[bool]("observing_seam", default=False)
+    open_scope = True
+
+    def completed() -> None:
+        # A caller may retain a coroutine or copied context past the lifetime of the probe.
+        if open_scope and active.get() and after is not None:
+            after()
 
     def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
         def invoke(*args: Any, **kwargs: Any) -> Any:
-            if not active.get():
+            if not open_scope or not active.get():
                 return fn(*args, **kwargs)
             if before is not None:
                 before()
             result = fn(*args, **kwargs)
-            return result if after is None else _observe_completion(call, result, after)
+            return result if after is None else _observe_completion(call, result, completed)
 
         return _preserve_async(fn, invoke)
 
@@ -610,6 +616,7 @@ def _seam_hook(
     try:
         yield
     finally:
+        open_scope = False
         active.reset(token)
         with _hook_lock:
             restore()

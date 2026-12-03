@@ -221,3 +221,27 @@ def test_transition_cannot_swallow_the_edit_deadline(mvcc_tables):
     finally:
         release.set()
         assert finished.wait(5)
+
+
+def test_awaiting_a_deferred_result_after_probe_exit_cannot_edit_the_next_arrangement(mvcc_tables):
+    import asyncio
+
+    events = []
+    pending = []
+
+    class Provider:
+        async def send(self):
+            events.append("effect")
+
+        def submit(self):
+            return self.send()
+
+    provider = Provider()
+    with pytest.raises(AssertionError, match="never reaching call"):
+        probe_concurrent_column_edit(
+            ExternalCall(provider, "submit"),
+            lambda: pending.append(provider.submit()),
+            lambda: events.append("late edit"),
+        )
+    asyncio.run(pending.pop())
+    assert events == ["effect"]

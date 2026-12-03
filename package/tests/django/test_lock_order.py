@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from django.db import IntegrityError, connection, transaction
+from django.db import IntegrityError, OperationalError, connection, connections, transaction
 from django.test.utils import CaptureQueriesContext
 
 from pytest_obligation.integrations._internal.postgres_sql import bare_identifiers
@@ -537,12 +537,24 @@ def test_a_failed_commit_does_not_merge_locks_into_the_next_transaction(two_tabl
             cursor.execute('DROP TABLE "lock_order_deferred"')
 
 
+@pytest.mark.django_db(transaction=True, databases=["default", "replica"])
 @pytest.mark.parametrize("release", [False, True], ids=["rollback", "release"])
 def test_savepoint_decides_whether_first_lock_survives(two_tables, release):
     with record_lock_order("nested") as report, transaction.atomic(), connection.cursor() as cursor:
         cursor.execute('SAVEPOINT "Case Sensitive"')
         _lock("lock_order_a")
         cursor.execute('RELEASE "Case Sensitive"' if release else 'ROLLBACK TO "Case Sensitive"')
+        # An independent connection witnesses PostgreSQL's lock lifetime.
+        with connections["replica"].cursor() as contender:
+            query = 'SELECT id FROM "lock_order_a" FOR UPDATE NOWAIT'
+            if release:
+                with pytest.raises(OperationalError) as blocked:
+                    contender.execute(query)
+                driver_error = blocked.value.__cause__
+                assert (getattr(driver_error, "sqlstate", None) or getattr(driver_error, "pgcode", None)) == "55P03"
+            else:
+                contender.execute(query)
+                assert contender.fetchone() is not None
         _lock("lock_order_b")
         _lock("lock_order_a")
     forward = LockSequence(label="ordinary", tables=("lock_order_a", "lock_order_b"))
