@@ -36,9 +36,27 @@ Keep the symlink tracked in Git. See CONTRIBUTING.md for platform setup.
 
 Documentation-only PRs execute zero tests unless a test or lane explicitly
 declares that documentation as an input. This includes CI contract tests,
-installed-wheel smoke and public-action smoke. Metadata/link/build checks may
-still validate documentation without running runtime tests. Declare execution
+installed-wheel smoke, package builds and public-action smoke. Local link checks
+and the documentation site build still validate documentation; the package build
+and metadata checks run only when the package lane is selected. Declare execution
 workflows, selector configuration, helpers, locks and non-import inputs; missing
 history or failed planning must execute the full affected lanes and fail the
 required planning gate. Ordinary PRs and pushes use selection; manual/release/scheduled/full overrides
 remain complete checkpoints.
+
+## GitHub Actions versions
+
+- ALWAYS use published major-version tags for established GitHub Actions, for example `actions/checkout@v7` and `actions/upload-artifact@v7`, so compatible fixes arrive without per-commit maintenance. NEVER replace those tags with commit hashes unless the user explicitly requests that exact exception. If a publisher has no major-version tag, use its published release tag rather than inventing a ref or substituting a hash.
+- ALWAYS use `gigaverse-app/dry-lint@main` until its v1 launch, then use `@v1`. Apply the same ref in workflow examples and adoption instructions.
+
+## Maintained Quint contracts
+
+Model contracts live in `contracts/`, mirroring the import path of the code they model
+([guide](contracts/README.md)). For behavior covered by one (the modelled code's docstring names it),
+review the implementation, `model.qnt`, the driver and the manifest together. Run
+`uv run --no-sync pytest -c contracts/quint.ini contracts --quint-require-complete` before publishing a behavior change.
+Regenerate a generated `*_driver.py` with `pytest-quint-connect codegen quint-connect.json`; never
+edit it by hand. Keep `history/` files (audit models, shipped pre-fix code) immutable,
+retain known-bad mutation controls, and investigate drift instead of automatically
+weakening an invariant or expected observation. This applies to registered
+contracts; unrelated changes do not require inventing a new specification.

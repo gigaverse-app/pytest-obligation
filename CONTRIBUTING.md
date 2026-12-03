@@ -102,22 +102,40 @@ See [package ownership and subtree development](package/docs/development.md) for
 
 ## Selective CI inputs
 
-`.github/test-lanes.json` selects complete framework/conformance lanes. A
-MongoDB-only test change runs MongoDB; changes to the shared plugin/runtime,
-shims, locks or CI configuration retain full testing. Explicit full runs and planner failures retain full-suite execution;
-ordinary main pushes use dependency selection.
+[CI-esta](https://github.com/gigaverse-app/ci-esta)'s `plan-work` plans complete
+framework/conformance lanes before any runner starts. The lanes are the names the
+jobs' conditions read (`fromJSON(needs.select-tests.outputs.lanes).<lane>`), and a
+change selects a lane through what its jobs run: the tests that import it
+([pytest-selective](https://github.com/gigaverse-app/pytest-selective)'s graph), the
+files tests declare they read, the publisher tests' declared CommonJS inputs, the files the wheel
+contains, and the scripts and local actions the job executes. A MongoDB-only test
+change runs MongoDB; the pytest plugin, which pytest loads into every session through
+its entry point, and anything it imports run every test lane; locks, project and
+pytest configuration run everything. Explicit full runs and planner failures retain
+full-suite execution; ordinary main pushes use dependency selection.
 
-Changes confined to `package/README.md` or `package/docs/` need packaging checks,
-not live framework test services. Build, metadata and lint checks remain available; installed-wheel runtime and
-compatibility/identity tests follow the wheel lane. CI contract tests follow
-the contracts lane, and type checks follow their declared inputs. The
-package prose is not executed by the test lanes. Root `docs/demo.tape` and
-`docs/demo_env.sh` remain demo-lane inputs because the executable README demo
-reads them. If tests begin consuming package documentation, declare that input.
+Changes confined to `package/docs/`, the root README, `docs/` prose or the Read the
+Docs site (`documentation/`, its requirements files and `mkdocs.yml`) run no tests,
+builds or smoke checks. `package/README.md` and `package/LICENSE` are embedded in the
+distributions, so they select the jobs that build the wheel: `build` and `due`. Root
+`docs/demo.tape` and `docs/demo_env.sh` select the demo lane because the executable
+README demo reads them. If tests begin consuming package documentation, declare that input.
 
-The planner JSON names the tests/inputs selecting each lane. An affected test
-outside all configured lane roots falls back to every lane and names the missing
-mapping. Add new test directories to a lane whose pytest command executes them.
+When a test or script starts reading a file by path, prefer a
+`# gv:test-dependency: PATH` comment for simple inputs or executed Python helpers.
+Repeated conventions belong in a directory `.gv-dependencies.yaml`: `relative_to: reader`
+resolves inputs beside each matched reader, keeping sibling contracts and demos separate.
+The manifests in `contracts/` and `demos/` cover new matching tests automatically.
+Use `kind: content` when scanning Python source without executing its imports; comments
+have import semantics. Keep a `<reader>.gv-dependency.yaml` for complex exceptions such
+as the README recording and routing harness. `pytest-selective audit --write-declarations`
+can discover missing reads; consolidate its output into these forms before committing.
+[.github/test-lanes.json](.github/test-lanes.json) extends the workflow with only
+what the graphs cannot see: the `core` lane's roots, the environment files that run
+every lane, and the type-check's project files. `uv run --no-project --with
+"ci-esta[selection]>=1.14.1" ci-esta lanes --config .github/test-lanes.json --base
+origin/main` shows what a change would run and why. A test outside every lane's roots
+falls back to every lane; add a new test directory to a job's test command.
 # Measured conformance execution
 
 The Wagtail and Due sessions run every conformance case with four isolated
@@ -165,9 +183,66 @@ guidance in `AGENTS.md`; do not commit the backup as another instruction source.
 
 Documentation-only PRs execute zero tests unless a test or lane explicitly
 declares that documentation as an input. This includes CI contract tests,
-installed-wheel smoke and public-action smoke. Metadata/link/build checks may
-still validate documentation without running runtime tests. Declare execution
+installed-wheel smoke, package builds and public-action smoke. Local link checks
+and the documentation site build still validate documentation; the package build
+and metadata checks run only when the package lane is selected. Declare execution
 workflows, selector configuration, helpers, locks and non-import inputs; missing
 history or failed planning must execute the full affected lanes and fail the
 required planning gate. Ordinary PRs and pushes use selection; manual/release/scheduled/full overrides
 remain complete checkpoints.
+
+## Duplication
+
+Install both hooks once in each clone:
+
+```bash
+uvx pre-commit install
+```
+
+The staged `dry-lint` hook uses Sonnet and the same `.dry-lint/baseline.json` as CI. Set your own
+`ANTHROPIC_API_KEY` in the shell or an untracked `.env`. Missing credentials fail strict judging.
+The `dry-lint-trailers` hook runs at `prepare-commit-msg`: duplicates fixed before the first push are
+recorded in the commit message and counted by the PR sticky. The hook environment uses Python 3.13,
+independently of the project's runtime environments.
+
+Model duplication review also runs by default in the staged hook and PR check, starting with dry-lint 1.4.0.
+Use `rev: v1` for hooks and `@v1` for the Action and CLI installs. If a cached hook environment still runs an
+older version, run `uvx pre-commit clean` and rerun the hook.
+With our Sonnet setup, model candidates require source review; Sonnet judges functions, and no TypeSafe key
+is required for model detection. Review declarations and consumers before accepting or dismissing a pair.
+The function baseline and weekly function sweep do not certify the existing model inventory. Follow
+[model adoption](https://github.com/gigaverse-app/dry-lint/blob/main/docs/model-adoption.md) for its separate
+reviewed baseline. The explicit opt-out is `--no-models` locally or `models: false` on the Action.
+
+The required judged `dry-lint` check rejects new blocking duplicates, incomplete judging and baseline
+widening. Forks first run `dry-lint detect`, then a trusted workflow judges the artifact. Read both
+functions in a finding: reuse the existing owner for the same concept, preserving behavior and running
+the affected tests; for different concepts, add a narrow `# dry-lint: distinct-from path::function`
+with the reason. Do not mechanically refactor from a score or add blanket ignores.
+
+The PR sticky tracks fixes across pushes, accepted-backlog cleanup and local-hook credit. Default-branch
+runs fold merged PRs into the repository's cumulative ledger. The README sign shows new duplicates kept
+out separately from old debt cleaned up; these are pair counts, not lines or estimated time savings.
+The cache-backed ledger restarts its counting period if evicted. Dismissals never earn cleanup credit.
+
+The weekly/manual **dry-lint audit** retains its complete report as an artifact, then opens or updates
+one `dry-lint/ratchet` PR containing only baseline, progress JSON and README metadata. It uses the inherited
+`GV_CI_CROSS_REPO_TOKEN` so normal PR checks run. Missing authentication, incomplete judgment or new debt
+fails visibly. A human or agent chooses and tests application refactors; the workflow does not edit application code.
+
+To inspect and record cleanup locally:
+
+```bash
+uv tool install --no-config --python 3.13 'dry-lint[anthropic] @ git+https://github.com/gigaverse-app/dry-lint@v1'
+dry-lint sweep --budget-usd 5 --report audit.json --output audit.md
+# Review findings, refactor selected code, and run its tests before updating the baseline.
+dry-lint sweep --update --budget-usd 5 --readme README.md --repository gigaverse-app/pytest-obligation --repository-id 1389937039
+```
+
+Commit the metadata with the refactor, or dispatch the weekly workflow after the cleanup merges. Preserve
+the existing baseline and its history; never reinitialize or broaden it. Keep raw reports and verdict caches
+out of Git. No-change audits leave metadata unchanged. The scope currently uses dry-lint defaults, excluding
+tests and migrations; changing the detection contract requires a reviewed migration.
+
+See the [full adoption playbook](https://github.com/gigaverse-app/dry-lint/blob/main/docs/adoption-playbook.md)
+and [sweep semantics](https://github.com/gigaverse-app/dry-lint/blob/main/docs/sweeps.md).

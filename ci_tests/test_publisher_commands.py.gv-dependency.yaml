@@ -1,0 +1,6 @@
+dependencies:
+  - inputs: ["//**/*.cjs"]
+    kind: content
+    reason: >-
+      Node loads the publisher tests and their CommonJS helpers from this repository.
+      Their report and archive fixtures are created in temporary directories.
