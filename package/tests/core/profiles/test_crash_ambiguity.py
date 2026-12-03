@@ -270,22 +270,27 @@ def test_refusing_reapplication_by_raising_is_a_legitimate_design() -> None:
 
 
 def _fault(transition, *, post=False, wired=True):
-    from pytest_obligation import AmbiguityFault
-    from pytest_obligation.poison import PoisonSwitch
+    from unittest.mock import Mock, patch
 
-    switch = PoisonSwitch()
+    from pytest_obligation import AmbiguityFault
+
     calls = []
+    seam = Mock()
 
     def run(row_id, token):
         if post:
             calls.append(row_id)
         if wired:
             try:
-                switch.check("boundary", "fault injected")
+                seam.check()
             finally:
                 transition(row_id, token)
 
-    return AmbiguityFault(run=run, inject=lambda: switch.poisoned("boundary"), provider_calls=lambda: len(calls))
+    return AmbiguityFault(
+        run=run,
+        inject=lambda fail: patch.object(seam, "check", side_effect=lambda: fail(ValueError("injected"))),
+        provider_calls=lambda: len(calls),
+    )
 
 
 def test_clean_refusal_before_provider_call_accepts_retryable_and_rejects_stranded_ambiguity() -> None:
@@ -329,7 +334,7 @@ def test_post_call_validation_failure_accepts_ambiguity_and_rejects_blind_retry(
         assert_post_call_validation_failure_leaves_ambiguity(_binding(machine))
 
     def raising_classification(_row_id: int, _token: UUID) -> None:
-        raise ValueError("unexpected provider payload")
+        pass  # The injected classifier error propagates.
 
     assert_post_call_validation_failure_leaves_ambiguity(
         _binding(machine).model_copy(update={"fail_classification_once": _fault(raising_classification, post=True)})
@@ -426,3 +431,72 @@ def test_generated_profile_c_contract_cases_exercise_opt_in_fault_proofs() -> No
     broken_post = _profile_c_cases(pre_mode="ok", post_mode="broken")
     with pytest.raises(AssertionError, match="returned the row to ordinary due work"):
         broken_post["C-assert_dead_claim_with_open_attempt_is_ambiguous"].run()
+
+
+@pytest.mark.parametrize(("state", "reason"), [("SENT", "terminal state"), ("CLAIMED", "absent from ordinary retry")])
+def test_refusal_cannot_be_settled_or_stranded_under_a_retryable_disposition(state, reason) -> None:
+    from pytest_obligation.profiles.crash_ambiguity import assert_clean_refusal_before_provider_call_stays_retryable
+
+    machine = _InMemoryMachine()
+
+    def lose_work(row):
+        machine.rows[row].state = state
+        return "REARM_READY"
+
+    binding = _binding(machine).model_copy(
+        update={
+            "resolve_stalled": lose_work,
+            "refuse_before_provider_call": _fault(lambda row, token: None),
+        }
+    )
+    with pytest.raises(AssertionError, match=reason):
+        assert_clean_refusal_before_provider_call_stays_retryable(binding)
+
+
+def test_one_provider_call_after_the_classifier_fault_cannot_prove_post_call_failure() -> None:
+    from unittest.mock import Mock, patch
+
+    from pytest_obligation import AmbiguityFault
+    from pytest_obligation.profiles.crash_ambiguity import assert_post_call_validation_failure_leaves_ambiguity
+
+    provider = Mock()
+    classifier = Mock()
+
+    def reversed_order(row, token):
+        try:
+            classifier.check()
+        finally:
+            provider.send()
+
+    fault = AmbiguityFault(
+        run=reversed_order,
+        provider_calls=lambda: provider.send.call_count,
+        inject=lambda fail: patch.object(classifier, "check", side_effect=lambda: fail(ValueError("bad reply"))),
+    )
+    with pytest.raises(AssertionError, match="at the fault"):
+        assert_post_call_validation_failure_leaves_ambiguity(
+            _binding(_InMemoryMachine()).model_copy(update={"fail_classification_once": fault})
+        )
+
+
+def test_clean_refusal_can_schedule_backoff_without_another_reaper_pass():
+    from pytest_obligation.profiles.crash_ambiguity import assert_clean_refusal_before_provider_call_stays_retryable
+
+    machine = _InMemoryMachine()
+    now = [0]
+
+    def backoff(row, token):
+        machine.rows[row].state = "READY"
+
+    def advance(row):
+        now[0] = 10
+
+    binding = _binding(machine).model_copy(
+        update={
+            "refuse_before_provider_call": _fault(backoff),
+            "advance_to_retry": advance,
+            "due_work_ids": lambda: machine.due_work_ids() if now[0] >= 10 else set(),
+            "resolve_stalled": lambda row: pytest.fail("the refusal already scheduled its retry"),
+        }
+    )
+    assert_clean_refusal_before_provider_call_stays_retryable(binding)

@@ -175,3 +175,73 @@ def test_lock_wait_worker_uses_deadlines_on_requested_alias() -> None:
 
     observed = probe_lock_wait_freshness(lambda: None, waiter, using="replica", timeout=1, require_block=False)
     assert observed.value == "1s"
+
+
+def test_concurrent_edit_waits_for_the_result_of_a_sync_sdk(mvcc_tables):
+    import asyncio
+
+    events = []
+
+    class Provider:
+        async def send(self):
+            events.append("effect")
+
+        def submit(self):
+            return self.send()
+
+    provider = Provider()
+    probe_concurrent_column_edit(
+        ExternalCall(provider, "submit"), lambda: asyncio.run(provider.submit()), lambda: events.append("edit")
+    )
+    assert events == ["effect", "edit"]
+
+
+def test_transition_cannot_swallow_the_edit_deadline(mvcc_tables):
+    import threading
+
+    provider = _Provider()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def edit():
+        try:
+            release.wait(10)
+        finally:
+            finished.set()
+
+    def handles_provider_timeout():
+        try:
+            provider.call()
+        except TimeoutError:
+            pass
+
+    try:
+        with pytest.raises(TimeoutError, match="database worker"):
+            probe_concurrent_column_edit(ExternalCall(provider, "call"), handles_provider_timeout, edit, timeout=0.1)
+    finally:
+        release.set()
+        assert finished.wait(5)
+
+
+def test_awaiting_a_deferred_result_after_probe_exit_cannot_edit_the_next_arrangement(mvcc_tables):
+    import asyncio
+
+    events = []
+    pending = []
+
+    class Provider:
+        async def send(self):
+            events.append("effect")
+
+        def submit(self):
+            return self.send()
+
+    provider = Provider()
+    with pytest.raises(AssertionError, match="never reaching call"):
+        probe_concurrent_column_edit(
+            ExternalCall(provider, "submit"),
+            lambda: pending.append(provider.submit()),
+            lambda: events.append("late edit"),
+        )
+    asyncio.run(pending.pop())
+    assert events == ["effect"]

@@ -376,3 +376,11 @@ def test_min_commits_rejects_fused_commit_count_and_invalid_values(ledger_host: 
     history = _retry(ref.fail_with_atomic_handoff).model_copy(update={"min_commits": 2})
     with pytest.raises(AssertionError, match=r"committed 1 time\(s\), fewer than its declared min_commits=2"):
         assert_crash_at_every_commit_converges(ref.RETRY_DELIVERY, history)
+
+
+def test_midpoint_requirement_is_derived_from_arrangement_before_transition(ledger_host: Host) -> None:
+    history = _retry(ref.fail_with_atomic_handoff).model_copy(
+        update={"expected_at_fault": {"worker died after commit 1": ref.attempt_and_successors}}
+    )
+    with pytest.raises(AssertionError, match="before recovery.*running"):
+        assert_crash_at_every_commit_converges(ref.RETRY_DELIVERY, history)

@@ -371,3 +371,10 @@ def test_empty_eligibility_selections_accept_empty_and_reject_errors_nonempty_or
     mutating = reference.binding().model_copy(update={"empty_selections": {"empty-gates": mutates_on_empty}})
     with pytest.raises(AssertionError, match="mutated durable state"):
         assert_empty_eligibility_selections_return_empty(mutating)
+
+
+def test_empty_selector_still_filters_when_the_ordinary_selector_has_a_candidate() -> None:
+    gate = GateReference().binding()
+    unfiltered = gate.model_copy(update={"empty_selections": {"empty filter": gate.due_work}})
+    with pytest.raises(AssertionError, match="empty filter.*instead of an empty result"):
+        assert_eligible_gate_recovers_lost_notification(unfiltered)

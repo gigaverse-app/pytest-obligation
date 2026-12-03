@@ -25,8 +25,8 @@ What it sees, and what it does not:
   ``set_autocommit(False)`` or raw ``BEGIN`` / ``START TRANSACTION``, and
   single autocommit statements that lock more than one table (such as a
   multi-table ``WITH`` CTE or a locking ``JOIN``) on one database alias, on the
-  thread that started recording. A savepoint (or ``ROLLBACK TO SAVEPOINT``)
-  does not start or end a sequence; a block that fails to open (a nested
+  thread that started recording. Release preserves acquired locks. Rollback to a
+  savepoint preserves previously witnessed edges and restores locks held at entry; a block that fails to open (a nested
   ``durable=True``) is not counted; another alias's blocks are ignored.
 * Only statements Django generates with quoted identifiers, which is what the
   ORM emits. Hand-written SQL is classified only when it quotes its tables
@@ -67,6 +67,7 @@ from typing import Any
 
 import pytest
 from django.db import DEFAULT_DB_ALIAS, connections
+from django.db.backends.postgresql.psycopg_any import sql as pg_sql
 from pydantic import PrivateAttr
 
 from pytest_obligation.integrations._internal.postgres_sql import blank_literals_and_comments
@@ -97,7 +98,11 @@ _CTE_HEAD = re.compile(
     r"\s*(?:\"[^\"]+\"|\w+)\s*(?:\([^)]*\)\s*)?AS\s+(?:NOT\s+)?(?:MATERIALIZED\s+)?\(", re.IGNORECASE
 )
 _CTE_SEPARATOR = re.compile(r"\s*,")
-_ROLLBACK_TO_SAVEPOINT = re.compile(r"ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO\b", re.IGNORECASE)
+_SAVEPOINT = re.compile(
+    r"(SAVEPOINT|RELEASE(?:\s+SAVEPOINT)?|ROLLBACK\s+(?:(?:WORK|TRANSACTION)\s+)?TO(?:\s+SAVEPOINT)?)"
+    r'\s+("(?:""|[^"])+"|[\w$]+)',
+    re.IGNORECASE,
+)
 
 
 class RowLock(HarnessModel):
@@ -240,29 +245,56 @@ class LockOrderRecorder(MutableHarnessModel):
     label: str
     using: str = DEFAULT_DB_ALIAS
     sequences: list[LockSequence] = []
-    _tables: list[str] = PrivateAttr(default_factory=list)
-    _waited: set[str] = PrivateAttr(default_factory=set)
-    _groups: list[frozenset[str]] = PrivateAttr(default_factory=list)
+    # Only acquisitions still held can precede a later lock. Savepoints index this history.
+    _held: list[tuple[RowLock, ...]] = PrivateAttr(default_factory=list)
+    _savepoints: list[tuple[str, int]] = PrivateAttr(default_factory=list)
     _thread: int = PrivateAttr(default_factory=threading.get_ident)
 
-    def finish(self) -> None:
-        if len(self._tables) > 1:
+    def _record_held(self) -> None:
+        tables: list[str] = []
+        waited: set[str] = set()
+        groups: list[frozenset[str]] = []
+        for locks in self._held:
+            new_tables = _distinct(lock.table for lock in locks if lock.table not in tables)
+            tables.extend(new_tables)
+            waited.update(lock.table for lock in locks if lock.waits)
+            if len(new_tables) > 1:
+                groups.append(frozenset(new_tables))
+        if len(tables) > 1:
             self.sequences.append(
                 LockSequence(
                     label=self.label,
-                    tables=tuple(self._tables),
-                    without_waiting=frozenset(self._tables) - self._waited,
-                    unordered_groups=tuple(self._groups),
+                    tables=tuple(tables),
+                    without_waiting=frozenset(tables) - waited,
+                    unordered_groups=tuple(groups),
                 )
             )
-        self._tables.clear()
-        self._waited.clear()
-        self._groups.clear()
+
+    def finish(self) -> None:
+        self._record_held()
+        self._held.clear()
+        self._savepoints.clear()
+
+    def _savepoint(self, command: str, identifier: str) -> None:
+        name = identifier[1:-1].replace('""', '"') if identifier.startswith('"') else identifier.lower()
+        if command == "SAVEPOINT":
+            self._savepoints.append((name, len(self._held)))
+            return
+        # The newest matching savepoint shadows any earlier one with the same name.
+        index = next((i for i in reversed(range(len(self._savepoints))) if self._savepoints[i][0] == name), -1)
+        if command == "ROLLBACK":
+            offset = self._savepoints[index][1] if index >= 0 else 0
+            if len(self._held) > offset:
+                self._record_held()
+                del self._held[offset:]
+            del self._savepoints[index + 1 :]
+        else:
+            del self._savepoints[max(0, index) :]
 
     def __call__(
         self,
         execute: Callable[[str, Any, bool, dict[str, Any]], Any],
-        sql: str,
+        sql: Any,
         params: Any,
         many: bool,
         context: dict[str, Any],
@@ -270,23 +302,23 @@ class LockOrderRecorder(MutableHarnessModel):
         if threading.get_ident() != self._thread:
             return execute(sql, params, many, context)
         database = connections[self.using]
-        keyword = leading_keyword(sql)
-        ends = keyword in ("COMMIT", "ROLLBACK", "END", "ABORT") and not _ROLLBACK_TO_SAVEPOINT.match(
-            statement_text(sql)
-        )
-        if ends:
+        text = sql.as_string(database.connection) if isinstance(sql, pg_sql.Composable) else sql
+        keyword = leading_keyword(text)
+        if keyword in ("SAVEPOINT", "ROLLBACK", "RELEASE"):
+            command = _SAVEPOINT.match(blank_literals_and_comments(statement_text(text)))
+            if command is not None:
+                result = execute(sql, params, many, context)
+                self._savepoint(keyword, command[2])
+                return result
+        if keyword in ("COMMIT", "ROLLBACK", "END", "ABORT"):
             try:
                 return execute(sql, params, many, context)
             finally:
                 self.finish()
         result = execute(sql, params, many, context)
-        locks = row_locks(sql)
+        locks = row_locks(text)
         if locks:
-            new_tables = _distinct(lock.table for lock in locks if lock.table not in self._tables)
-            self._tables.extend(new_tables)
-            self._waited.update(lock.table for lock in locks if lock.waits)
-            if len(new_tables) > 1:
-                self._groups.append(frozenset(new_tables))
+            self._held.append(locks)
             if database.get_autocommit() and not _postgres_in_transaction(database):
                 self.finish()
         return result

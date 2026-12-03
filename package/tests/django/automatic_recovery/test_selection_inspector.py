@@ -256,6 +256,12 @@ def test_a_selection_that_reads_the_settled_history_fails_the_scan_ratio() -> No
         assert_selection_scan_ratio_is_bounded(_sweep(), rows=50)
 
 
+def test_scan_ratio_accepts_a_factory_that_owns_its_commit() -> None:
+    sweep = _sweep().model_copy(update={"make_owed": transaction.atomic(durable=True)(_make_owed)})
+    with hosted(django_host(set())):
+        assert_selection_scan_ratio_is_bounded(sweep, rows=1)
+
+
 def test_an_indexed_selection_passes_the_scan_ratio() -> None:
     _settled_history(2000)
     _add_due_index()
@@ -292,7 +298,8 @@ def _history_sweep() -> DueWorkSweep:
 
 
 def _history_proof() -> None:
-    assert_selection_cost_does_not_grow_with_the_history(_history_sweep(), history_rows=_HISTORY_ROWS)
+    with hosted(django_host(set(), seeding_scope=transaction.atomic)):
+        assert_selection_cost_does_not_grow_with_the_history(_history_sweep(), history_rows=_HISTORY_ROWS)
 
 
 def test_a_selection_served_by_its_partial_index_reads_only_the_owed_rows() -> None:

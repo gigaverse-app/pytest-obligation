@@ -292,6 +292,8 @@ def assert_eligible_gate_recovers_lost_notification(gate: ExecutionGate) -> None
         assert not_before is not None
         assert gate.not_before() >= not_before, f"{gate.name}: readiness moved not-before earlier"
     assert gate.identity in gate.due_work(), f"{gate.name}: eligible intent is absent from production selection"
+    if gate.empty_selections:
+        assert_empty_eligibility_selections_return_empty(gate)
     elapsed = timedelta(0)
     while True:
         gate.recover()
