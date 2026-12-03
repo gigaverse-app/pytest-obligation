@@ -264,3 +264,64 @@ no-execution, no-provider-effect and retained-intent assertions. It then require
 the released identity in the sweep selection and observes its recovery through
 the sweep's dispatch path. The binding does not need to move the application's
 gate into a copied database predicate.
+
+## Pre-call refusal and post-call classification in Profile C
+
+A generated Profile C contract exercises a declared `refuse_before_provider_call`
+during its retryable-claim case and a declared `fail_classification_once` during
+its ambiguous-claim case. Each `AmbiguityFault` binds a production entry point,
+a fault at its dependency boundary, and an independent count of provider calls.
+
+For example, a publisher whose provider reply needs classification can bind its
+post-attempt entry point like this. Here `classifier` is the object the publisher
+actually calls, and `provider.requests` is recorded by the test provider.
+
+```python
+from contextlib import contextmanager
+from unittest.mock import patch
+
+from pytest_obligation import AmbiguityFault
+
+
+@contextmanager
+def invalid_reply():
+    with patch.object(classifier, "classify", side_effect=ValueError("invalid reply")) as fault:
+        yield lambda: fault.call_count
+
+
+classification_failure = AmbiguityFault(
+    run=publisher.send_and_classify,
+    inject=invalid_reply,
+    provider_calls=lambda: len(provider.requests),
+)
+```
+
+Set `fail_classification_once=classification_failure` on the ambiguity binding.
+The harness starts the attempt before calling `run(row_id, token)`. It requires
+one provider call and one classification fault, then drives stalled-work
+resolution if needed. For pre-call refusal, bind the admission or policy check
+as the fault and drive the claimed row before attempt entry. The harness requires
+one refusal and zero provider calls.
+
+## Standalone Django database probes
+
+Call these helpers from an adopter test marked
+`@pytest.mark.django_db(transaction=True)`. The lock-wait and concurrent-edit
+probes use a second connection to the selected alias. Bind each callback to
+that alias and enter from autocommit so the other session can observe commits.
+
+- Use `probe_lock_wait_freshness` to hold the coordinating row, change related
+  data, and run the real reader on the waiter. Assert what the reader returned
+  after PostgreSQL confirmed it blocked. The lock-order recorder can compare
+  separate statements in one transaction. Tables first locked by a single
+  CTE or join form an unordered group.
+- Enter `suppress_updates_with_trigger` before starting workers. Read its hit
+  counter after joining them. The counter includes suppressed updates from all
+  sessions, including attempts subsequently rolled back.
+- Keep `forbid_replica_reads` active until workers finish. It checks Django
+  routing and cursor execution on the configured aliases in this Python process.
+  Enter the guard separately in any worker running in another process.
+
+For a fast-path comparison, have `FastPathParity.arrange` construct fresh,
+equivalent state twice and have `observe` return a comparable snapshot. The
+proof checks both starting observations, both outcomes, and the per-hook counts.
