@@ -17,7 +17,7 @@ from django.db import connection, transaction
 from pytest_obligation.crash_histories import HandoffHistory, crash_histories
 from pytest_obligation.integrations.django import lifecycle_references as ref
 from pytest_obligation.integrations.django.commits import django_worker_killer
-from pytest_obligation.integrations.django.writes import is_pure_read_select, leading_keyword
+from pytest_obligation.integrations.django.writes import leading_keyword
 from pytest_obligation.worker_death import WorkerDied
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -107,33 +107,9 @@ def test_the_leading_keyword_reads_what_postgresql_reads(sql: str, keyword: str)
     assert leading_keyword(sql) == keyword
 
 
-@pytest.mark.parametrize(
-    ("sql", "expected"),
-    [
-        ('SELECT "app_t"."id" FROM "app_t" WHERE ("app_t"."id" = %s AND "app_t"."x" IN (%s, %s)) LIMIT 21', True),
-        ('SELECT COUNT(*) AS "__count" FROM "app_t" WHERE "app_t"."status" = \'ok; FOR UPDATE\'', True),
-        ('SELECT COALESCE("a", %s), MAX("b") FROM "app_t" /* comment */ WHERE ("c" IS NOT NULL)', True),
-        ("SELECT fail_attempt(%s)", False),
-        ("SELECT(fail_attempt(%s))", False),
-        ('SELECT "fail_attempt"(%s)', False),
-        ("SELECT public.count(*) FROM t", False),
-        ("SELECT /* outer /* inner */ outer */ fail_attempt/* c */(%s)", False),
-        ('SELECT "id" FROM "app_t" WHERE "id" = %s FOR UPDATE', False),
-        ('SELECT "id" FROM "app_t" WHERE "id" = %s FOR SHARE', False),
-        ('SELECT "id" INTO tmp_t FROM "app_t"', False),
-        ("SELECT 1; INSERT INTO t VALUES (1)", False),
-        ("SELECT $$body$$", False),
-        ("SELECT /* unterminated", False),
-    ],
-)
-def test_pure_read_select_classifier_is_conservative(sql: str, expected: bool) -> None:
-    assert is_pure_read_select(sql) is expected
-
-
-def test_pure_autocommit_select_skips_transaction_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_literal_liveness_check_skips_transaction_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     from pytest_obligation.integrations.django import writes
 
-    pk = _running()
     probed: list[str] = []
     original_run = writes._run
 
@@ -142,9 +118,9 @@ def test_pure_autocommit_select_skips_transaction_probe(monkeypatch: pytest.Monk
         return original_run(database, sql, fetch=fetch)
 
     monkeypatch.setattr(writes, "_run", spy_run)
-    with django_worker_killer(None) as worker:
-        assert _status(pk) == Status.RUNNING
-        assert ref.LifecycleAttempt.objects.filter(pk=pk).count() == 1
+    with django_worker_killer(None) as worker, connection.cursor() as cursor:
+        cursor.execute("SELECT 1")
+        assert cursor.fetchone() == (1,)
     assert probed == []
     assert worker.commits == 0
 
@@ -281,3 +257,19 @@ def test_a_crash_history_through_async_to_sync_leaves_no_executor_thread_behind(
     for thread in _executor_threads() - before:
         thread.join(timeout=5)  # a released executor's thread exits on its own, promptly
     assert _executor_threads() <= before
+
+
+def test_autocommit_view_that_writes_is_a_crash_boundary() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"CREATE FUNCTION pg_temp.mark_complete() RETURNS int LANGUAGE sql AS "
+            f"$$ UPDATE {table} SET status = 'complete' WHERE id = {pk} RETURNING 1 $$"
+        )
+        cursor.execute("CREATE TEMP VIEW observed_update AS SELECT pg_temp.mark_complete() AS n")
+        with django_worker_killer(None) as worker:
+            cursor.execute("SELECT n FROM observed_update")
+            assert cursor.fetchone() == (1,)
+    assert _status(pk) == Status.COMPLETE
+    assert worker.commits == 1
