@@ -72,3 +72,33 @@ def test_held_publications_record_the_message_and_run_nothing(eager_task) -> Non
     assert eager_task.runs == []
     eager_task.delay(9)
     assert eager_task.runs == [9], "outside the block, an eager publication runs again"
+
+
+def test_empty_queryset_helper_catches_leaked_empty_result_set_and_nonempty_fallback() -> None:
+    from django.core.exceptions import EmptyResultSet
+    from django.db.models import QuerySet
+
+    from pytest_obligation.integrations.django.selection import assert_empty_queryset_is_handled
+
+    ref.LifecycleAttempt.objects.create(status=ref.Status.REQUESTED)
+
+    def safe_builder(qs: QuerySet[ref.LifecycleAttempt]) -> list[int]:
+        try:
+            qs.query.get_compiler(using="default").as_sql()
+        except EmptyResultSet:
+            return []
+        return list(qs.values_list("pk", flat=True))
+
+    def crashing_builder(qs: QuerySet[ref.LifecycleAttempt]) -> list[int]:
+        # Compiles incoming QuerySet directly into a CTE without catching EmptyResultSet.
+        qs.query.get_compiler(using="default").as_sql()
+        return list(qs.values_list("pk", flat=True))
+
+    def leaky_builder(_qs: QuerySet[ref.LifecycleAttempt]) -> list[int]:
+        return list(ref.LifecycleAttempt.objects.values_list("pk", flat=True))
+
+    assert_empty_queryset_is_handled("safe cte", safe_builder, ref.LifecycleAttempt)
+    with pytest.raises(AssertionError, match="raised EmptyResultSet"):
+        assert_empty_queryset_is_handled("crashing cte", crashing_builder, ref.LifecycleAttempt)
+    with pytest.raises(AssertionError, match="instead of empty"):
+        assert_empty_queryset_is_handled("leaky cte", leaky_builder, ref.LifecycleAttempt)

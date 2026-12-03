@@ -199,8 +199,8 @@ def test_a_replica_collapsed_onto_the_primary_is_refused_rather_than_answered() 
         assert_selection_does_not_read_the_replica(_scheduled(ref.due_for_recovery))
 
 
-def test_a_project_that_declares_no_replica_reads_the_primary() -> None:
-    # The test settings mirror no alias, so no alias is a replica.
+def test_a_project_that_declares_no_replica_reads_the_primary(settings: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(settings.DATABASES["replica"]["TEST"], "MIRROR")
     assert_selection_does_not_read_the_replica(_sweep(lambda: ref.due_for_recovery().using("replica")))
 
 

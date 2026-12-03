@@ -102,6 +102,18 @@ def _commit_scope() -> Iterator[None]:
         yield
 
 
+@contextmanager
+def _seeding_scope() -> Iterator[None]:
+    """Batch bulk row seeding into one database transaction when running in autocommit."""
+    from django.db import connection, transaction
+
+    if connection.in_atomic_block:
+        yield
+        return
+    with transaction.atomic():
+        yield
+
+
 def django_host(
     production_packages: Collection[str],
     *,
@@ -162,6 +174,7 @@ def django_host(
         handoff_runner=handoff_runner,
         stop_exception=stop_exception,
         commit_scope=_commit_scope,
+        seeding_scope=_seeding_scope,
     )
 
 

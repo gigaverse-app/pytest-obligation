@@ -107,6 +107,51 @@ def test_the_leading_keyword_reads_what_postgresql_reads(sql: str, keyword: str)
     assert leading_keyword(sql) == keyword
 
 
+def test_literal_liveness_check_skips_transaction_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pytest_obligation.integrations.django import writes
+
+    probed: list[str] = []
+    original_run = writes._run
+
+    def spy_run(database: Any, sql: str, *, fetch: bool = False) -> Any:
+        probed.append(sql)
+        return original_run(database, sql, fetch=fetch)
+
+    monkeypatch.setattr(writes, "_run", spy_run)
+    with django_worker_killer(None) as worker, connection.cursor() as cursor:
+        cursor.execute("SELECT 1")
+        assert cursor.fetchone() == (1,)
+    assert probed == []
+    assert worker.commits == 0
+
+
+def test_read_probe_batches_on_supported_psycopg3_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    from django.db.backends.postgresql.psycopg_any import is_psycopg3
+
+    if not is_psycopg3:
+        pytest.skip("psycopg2 uses the serial transaction probe")
+    from psycopg import Pipeline
+
+    if not Pipeline.is_supported():
+        pytest.skip("libpq does not support pipelines")
+
+    pk = _running()
+    raw = connection.connection
+    pipelines = []
+    original = raw.pipeline
+
+    def counted():
+        pipelines.append(1)
+        return original()
+
+    monkeypatch.setattr(raw, "pipeline", counted)
+    with django_worker_killer(None) as worker:
+        assert _status(pk) == Status.RUNNING
+        assert ref.LifecycleAttempt.objects.filter(pk=pk).count() == 1
+    assert len(pipelines) == 2
+    assert worker.commits == 0
+
+
 @pytest.mark.parametrize("command", ["UPDATE", "DELETE"])
 def test_a_function_write_in_a_zero_row_statement_counts_as_a_commit(command: str) -> None:
     pk = _running()
@@ -239,3 +284,72 @@ def test_a_crash_history_through_async_to_sync_leaves_no_executor_thread_behind(
     for thread in _executor_threads() - before:
         thread.join(timeout=5)  # a released executor's thread exits on its own, promptly
     assert _executor_threads() <= before
+
+
+def test_autocommit_view_that_writes_is_a_crash_boundary() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"CREATE FUNCTION pg_temp.mark_complete() RETURNS int LANGUAGE sql AS "
+            f"$$ UPDATE {table} SET status = 'complete' WHERE id = {pk} RETURNING 1 $$"
+        )
+        cursor.execute("CREATE TEMP VIEW observed_update AS SELECT pg_temp.mark_complete() AS n")
+        with django_worker_killer(None) as worker:
+            cursor.execute("SELECT n FROM observed_update")
+            assert cursor.fetchone() == (1,)
+    assert _status(pk) == Status.COMPLETE
+    assert worker.commits == 1
+
+
+def test_autocommit_subquery_view_that_writes_is_a_crash_boundary() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"CREATE FUNCTION pg_temp.mark_complete_subquery() RETURNS int LANGUAGE sql AS "
+            f"$$ UPDATE {table} SET status = 'complete' WHERE id = {pk} RETURNING {pk} $$"
+        )
+        cursor.execute("CREATE TEMP VIEW observed_subquery_update AS SELECT pg_temp.mark_complete_subquery() AS n")
+        with django_worker_killer(None) as worker:
+            cursor.execute(f"SELECT id FROM {table} WHERE id IN (SELECT n FROM observed_subquery_update)")
+            assert cursor.fetchone() == (pk,)
+    assert _status(pk) == Status.COMPLETE
+    assert worker.commits == 1
+
+
+def test_replacing_a_previously_read_table_with_a_writing_view_keeps_the_crash_point() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import connections
+
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE observer_relation (n int)")
+        cursor.execute("INSERT INTO observer_relation VALUES (0)")
+        cursor.execute("CREATE TEMP TABLE recorded_receipt (n int)")
+
+        def replace_table() -> None:
+            try:
+                with transaction.atomic(), connection.cursor() as ddl:
+                    ddl.execute("ALTER TABLE observer_relation RENAME TO observer_original")
+                    ddl.execute(
+                        "CREATE FUNCTION observer_receipt() RETURNS int LANGUAGE plpgsql AS "
+                        "$$ BEGIN INSERT INTO recorded_receipt VALUES (1); RETURN 1; END $$"
+                    )
+                    ddl.execute("CREATE VIEW observer_relation AS SELECT observer_receipt() AS n")
+            finally:
+                connections.close_all()
+
+        try:
+            with ThreadPoolExecutor(1) as pool, django_worker_killer(None) as worker:
+                cursor.execute("SELECT n FROM observer_relation")
+                assert cursor.fetchone() == (0,)
+                pool.submit(replace_table).result(timeout=10)
+                cursor.execute("SELECT n FROM observer_relation")
+                assert cursor.fetchone() == (1,)
+            cursor.execute("SELECT count(*) FROM recorded_receipt")
+            assert cursor.fetchone() == (1,)
+            assert worker.commits == 1
+        finally:
+            cursor.execute("DROP FUNCTION IF EXISTS observer_receipt() CASCADE")
+            cursor.execute("DROP TABLE IF EXISTS observer_original, observer_relation")

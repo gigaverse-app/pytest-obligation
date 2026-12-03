@@ -1318,8 +1318,10 @@ def assert_selection_scan_ratio_is_bounded(
     Real work rather than a timing: the ratio is a property of the data and the
     index, so it is stable across machines in a way wall-clock never is.
     """
-    for index in range(rows):
-        sweep.make_owed(age=declared_recovery_delay(sweep) + timedelta(minutes=index + 1))
+    delay = declared_recovery_delay(sweep)
+    with current_host().seeding_scope():
+        for index in range(rows):
+            sweep.make_owed(age=delay + timedelta(minutes=index + 1))
 
     selection = sweep.due_work()
     returned, removed = _inspector(selection, "assert_selection_scan_ratio_is_bounded").scan_counts(selection)
@@ -1367,10 +1369,11 @@ def assert_selection_cost_does_not_grow_with_the_history(
     it builds ``history_rows`` rows through ``make_terminal``.
     """
     delay = declared_recovery_delay(sweep)
-    for _ in range(history_rows):
-        sweep.make_terminal(age=delay + timedelta(days=30))
-    for index in range(owed_rows):
-        sweep.make_owed(age=delay + timedelta(minutes=index + 1))
+    with current_host().seeding_scope():
+        for _ in range(history_rows):
+            sweep.make_terminal(age=delay + timedelta(days=30))
+        for index in range(owed_rows):
+            sweep.make_owed(age=delay + timedelta(minutes=index + 1))
 
     selected = _selected_identities(sweep)
     expected = owed_rows if sweep.page_size is None else min(owed_rows, sweep.page_size)

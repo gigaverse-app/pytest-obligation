@@ -138,9 +138,17 @@ class ExecutionGate(HarnessModel, Generic[IdentityT, SnapshotT, ObservationT]):
     #: tenth of ``recheck_after``.
     clock_resolution: timedelta = timedelta(microseconds=1)
 
+    #: Optional degenerate/empty-set selections (for example querying with an
+    #: empty gate set or empty candidate queryset). Each must evaluate cleanly
+    #: to an empty result without raising (e.g. Django's ``EmptyResultSet``) or
+    #: mutating durable state.
+    empty_selections: Mapping[str, Callable[[], Iterable[Any]]] = {}
+
     def model_post_init(self, _context: Any) -> None:
         if not self.routes or any(not name.strip() for name in self.routes):
             raise ObligationContractDesignError("ExecutionGate needs named execution routes")
+        if any(not name.strip() for name in self.empty_selections):
+            raise ObligationContractDesignError("ExecutionGate empty_selections entries must have non-blank names")
         if self.recovery_interval <= timedelta(0) or self.recovery_timeout < self.recovery_interval:
             raise ObligationContractDesignError(
                 "ExecutionGate needs a positive interval and a covering recovery timeout"
@@ -184,10 +192,13 @@ def assert_gate_bindings_are_production_bound(gate: ExecutionGate) -> None:
             forbidden=INVOCATION_AUTHORING_OPERATIONS,
             production_shape="the production execution or recovery entry point",
         )
-    for field, binding, shape in (
+    selection_checks: list[tuple[str, Callable[[], Iterable[Any]], str]] = [
         ("due_work", gate.due_work, "the production eligible selection"),
         ("owed_work", gate.owed_work, "the production selection of everything still owed"),
-    ):
+    ]
+    for name, callback in gate.empty_selections.items():
+        selection_checks.append((f"empty_selections[{name}]", callback, "the production empty-set eligibility query"))
+    for field, binding, shape in selection_checks:
         assert_binding_reaches_production(
             adopter=gate.name,
             field=field,
@@ -209,6 +220,28 @@ def _inspected(gate: ExecutionGate) -> int:
     return gate.inspections() if gate.inspections is not None else gate.executions()
 
 
+def assert_empty_eligibility_selections_return_empty(gate: ExecutionGate) -> None:
+    """
+    Degenerate or empty-set eligibility queries evaluate cleanly to empty without mutating state.
+
+    Catches raw SQL or CTE builders that crash on empty inputs (such as Django's
+    ``EmptyResultSet``) or fall back to an unfiltered scan.
+    """
+    if not gate.empty_selections:
+        raise ObligationContractDesignError(f"{gate.name}: declare empty_selections on ExecutionGate to run this proof")
+    mutations = gate.mutation_count()
+    for name, query in gate.empty_selections.items():
+        try:
+            items = list(query())
+        except Exception as error:
+            raise AssertionError(
+                f"{gate.name}: empty-set selection {name!r} raised {type(error).__name__}: {error}. "
+                f"Degenerate/empty eligibility inputs must return an empty selection cleanly"
+            ) from error
+        assert not items, f"{gate.name}: empty-set selection {name!r} returned {items!r} instead of an empty result"
+        assert gate.mutation_count() == mutations, f"{gate.name}: empty-set selection {name!r} mutated durable state"
+
+
 def assert_blocked_gate_preserves_intent(gate: ExecutionGate) -> None:
     """
     Blocked work stays owed and unselected, and no route or recovery touches it.
@@ -220,6 +253,8 @@ def assert_blocked_gate_preserves_intent(gate: ExecutionGate) -> None:
     """
     assert gate.identity in gate.owed_work(), f"{gate.name}: blocked intent must remain owed"
     assert gate.identity not in gate.due_work(), f"{gate.name}: blocked intent was selected"
+    if gate.empty_selections:
+        assert_empty_eligibility_selections_return_empty(gate)
     state, outcome, calls, executions = gate.reserved_state(), gate.observe(), gate.effect_calls(), gate.executions()
     not_before = gate.not_before() if gate.not_before else None
     assert outcome != gate.expected, f"{gate.name}: positive control: example is already complete"

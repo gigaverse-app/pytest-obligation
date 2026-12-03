@@ -13,6 +13,10 @@ from collections.abc import Callable
 from typing import Any
 
 from django.db import connections
+from django.db.backends.postgresql.psycopg_any import is_psycopg3
+
+if is_psycopg3:
+    from psycopg import Pipeline
 
 from pytest_obligation.models import HarnessModel
 
@@ -123,9 +127,11 @@ def execute_reporting_autocommit_write(
     explicit single-statement transaction, and PostgreSQL's transaction-id
     assignment decides: an xid is assigned exactly when the transaction wrote
     (a row lock or an explicit allocation assigns one too, so this can only
-    over-count a boundary, never miss one). That is autocommit's own semantics
-    made observable. Other statements report through their command status,
-    which also keeps utility statements that refuse a transaction block out of one.
+    over-count a boundary, never miss one). A literal liveness check skips the probe.
+    On an ordinary psycopg 3 cursor, the SELECT and its server-side check can
+    share one pipeline synchronization. Other
+    statements report through their command status, which also keeps utility
+    statements that refuse a transaction block out of one.
 
     A transaction someone else owns is never begun or ended here. The server's
     own transaction status is consulted as well as Django's autocommit flag,
@@ -147,6 +153,31 @@ def execute_reporting_autocommit_write(
     if keyword not in _TRANSACTIONAL_STATEMENTS:
         result = execute(sql, params, many, context)
         return result, row_write(sql, context["cursor"]) is not None
+    if not many and sql.strip().upper() == "SELECT 1":
+        return execute(sql, params, many, context), False
+    if (
+        is_psycopg3
+        and Pipeline.is_supported()
+        and not database.info.pipeline_status
+        and keyword == "SELECT"
+        and not many
+        and ";" not in sql
+        and not getattr(context["cursor"].cursor, "name", None)
+        and len(connection.execute_wrappers) == 1
+    ):
+        # Queue the actual read and its xid observation in the same explicit transaction.
+        # The driver synchronizes once on pipeline exit. COMMIT precedes the crash notification.
+        with connection.wrap_database_errors, database.cursor() as probe:
+            try:
+                with database.pipeline():
+                    database.execute("BEGIN")
+                    result = execute(sql, params, many, context)
+                    probe.execute("SELECT pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL")
+                    database.execute("COMMIT")
+            except BaseException:
+                _run(database, "ROLLBACK")
+                raise
+            return result, bool(probe.fetchone()[0])
     _run(database, "BEGIN")
     try:
         result = execute(sql, params, many, context)
