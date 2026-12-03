@@ -42,6 +42,7 @@ def in_flight_histories(
     repair_triggers: Mapping[str, str] | None = None,
     recreation: bool = False,
     rejected_retirement_seams: tuple[str, ...] = (),
+    late_write_repair: bool = True,
 ) -> tuple[History, ...]:
     histories = []
     admit = step(Op.ADMIT, value=intents[0])
@@ -178,7 +179,7 @@ def in_flight_histories(
                 ],
             )
 
-    for seam in repair_seams or (() if retirement else seams):
+    for seam in repair_seams or (seams if late_write_repair and not retirement else ()):
         # Exercise repair after the old accepted call overwrites the newer
         # authority. Arming before retirement tests command rejection instead:
         # a synchronous retire may correctly roll back and raise to its caller.

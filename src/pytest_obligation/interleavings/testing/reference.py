@@ -204,3 +204,48 @@ def retained_unknown_reference(
             return (claim_all or key == evidence_key) and not (evidence_disappears and evidence_reads > 1)
 
         yield session.model_copy(update={"recover": recover, "uncertain_repair_owed": evidence})
+
+
+@contextmanager
+def notification_publisher(*, drop_updates: bool = False) -> Iterator[InFlightSession[int, str, bool]]:
+    # The publisher owns desired and acknowledged revisions. Only the provider
+    # callback appends to the channel, so a held message can arrive out of order.
+    desired: dict[int, int] = {}
+    acknowledged: dict[int, int] = {}
+    messages: list[tuple[int, int]] = []
+    provider = ProviderControl(accept=lambda apply: AcceptedProviderRequest(apply=apply))
+
+    def admit(value: str) -> int:
+        handle = len(desired)
+        desired[handle] = 1
+        return handle
+
+    def publish(handle: int) -> None:
+        revision = desired[handle]
+        with provider.explained_failures(TimeoutError):
+            if not (drop_updates and revision > 1):
+                provider.invoke("write", str(handle), partial(messages.append, (handle, revision)))
+            acknowledged[handle] = revision
+
+    def change(handle: int, value: str) -> None:
+        desired[handle] += 1
+        publish(handle)
+
+    def recover() -> None:
+        for handle, revision in desired.items():
+            if acknowledged.get(handle) != revision:
+                publish(handle)
+
+    yield InFlightSession(
+        intents={value: Intent(value=value, expected=True) for value in ("A", "B", "C")},
+        admit=admit,
+        start=publish,
+        change=change,
+        observe=lambda handle: (handle, desired[handle]) in messages,
+        recover=recover,
+        advance=lambda seconds: None,
+        retained=lambda handle: handle in desired,
+        provider=provider,
+        desired_identity=lambda handle: str(desired[handle]),
+        acknowledged_identity=lambda handle: str(acknowledged.get(handle)),
+    )
