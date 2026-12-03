@@ -38,6 +38,7 @@ from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from pytest_obligation.host import Host, PublicationBreaker, ReceiverBreaker
 from pytest_obligation.integrations.clocks import time_machine_clock
@@ -45,6 +46,9 @@ from pytest_obligation.worker_death import CommitWorker, LostCommitReplies, coun
 
 #: Commands whose writes the server cannot report in advance.
 SCRIPT_COMMANDS = frozenset({"EVAL", "EVALSHA", "FCALL"})
+
+#: Server-reported COMMAND write flags cached per Redis connection pool.
+_COMMAND_FLAGS_BY_POOL: WeakKeyDictionary[Any, dict[str, frozenset[str]]] = WeakKeyDictionary()
 
 
 def _command_name(args: tuple[Any, ...]) -> str:
@@ -58,14 +62,28 @@ class _Writes:
     def __init__(self, client: Any, execute_command: Callable[..., Any]) -> None:
         self._client = client
         self._execute_command = execute_command
-        self._flags: dict[str, frozenset[str]] = {}
+        self._flags: dict[str, frozenset[str]] | None = None
 
     def __call__(self, args: tuple[Any, ...]) -> bool:
-        if not self._flags:
-            for name, info in self._execute_command(self._client, "COMMAND").items():
-                self._flags[name.upper()] = frozenset(info.get("flags", ()))
+        flags = self._flags
+        if flags is None:
+            pool = self._client.connection_pool
+            try:
+                cached = _COMMAND_FLAGS_BY_POOL.get(pool)
+            except TypeError:
+                cached = None
+            if cached is None:
+                cached = {
+                    name.upper(): frozenset(info.get("flags", ()))
+                    for name, info in self._execute_command(self._client, "COMMAND").items()
+                }
+                try:
+                    _COMMAND_FLAGS_BY_POOL[pool] = cached
+                except TypeError:
+                    pass
+            self._flags = flags = cached
         name = _command_name(args)
-        return name in SCRIPT_COMMANDS or "write" in self._flags.get(name, frozenset())
+        return name in SCRIPT_COMMANDS or "write" in flags.get(name, frozenset())
 
 
 @contextmanager

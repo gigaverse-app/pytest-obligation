@@ -108,6 +108,8 @@ BROKER_FULL = "the Redis broker was full"
 _TASK = "DUE_WORK_CELERY_TASK"
 #: ``module:function`` the worker calls once it has loaded its tasks, before it forks its pool.
 _SETUP = "DUE_WORK_CELERY_SETUP"
+#: Marker file the worker creates on ``worker_ready`` so idle polling never burns inspect timeouts during boot.
+_READY = "DUE_WORK_CELERY_READY"
 
 
 @contextmanager
@@ -117,6 +119,7 @@ def running_worker(
     fault: str | None = None,
     task: str | None = None,
     marker: Path | None = None,
+    ready: Path | None = None,
     env: Mapping[str, str] | None = None,
     log: Path | None = None,
     worker_args: Sequence[str] = (),
@@ -147,6 +150,7 @@ def running_worker(
         **fault_environment(fault, marker),
         _TASK: task or "",
         _SETUP: worker_setup or "",
+        _READY: str(ready) if ready is not None else "",
     }
     output = open(log, "ab") if log is not None else subprocess.DEVNULL  # noqa: SIM115 - closed below
     command = [sys.executable, "-m", "pytest_obligation.integrations.celery_worker", app, *worker_args]
@@ -225,26 +229,44 @@ def worker_history(
 
     node = _node_name(worker_args)
     arguments = tuple(worker_args) if node in worker_args else (*worker_args, "--hostname", node)
-    is_settled = settled if settled is not None else _idle(app, node, arguments)
+    # Without an explicit settled predicate, _idle continuously observes zero queued/active/reserved/scheduled
+    # work across the full quiet window, so a second blind sleep(quiet) afterwards would only double-wait.
+    is_settled = settled if settled is not None else _idle(app, node, arguments, idle_for=max(IDLE_FOR, quiet))
 
-    def worker(fault: str | None = None, marker: Path | None = None) -> AbstractContextManager[object]:
+    def worker(
+        fault: str | None = None, marker: Path | None = None, ready: Path | None = None
+    ) -> AbstractContextManager[subprocess.Popen[bytes]]:
         environment = env() if callable(env) else env
         return running_worker(
             app,
             fault=fault,
             task=task,
             marker=marker,
+            ready=ready,
             env=environment,
             log=log,
             worker_args=arguments,
             worker_setup=worker_setup,
         )
 
+    def wait_until_settled(handle: HandleT, process: subprocess.Popen[bytes], ready: Path, what: str) -> None:
+        if settled is None:
+            wait_until(
+                lambda: ready.exists() or process.poll() is not None,
+                timeout=timeout,
+                what=f"{name}: worker did not become ready",
+                poll=0.02,
+            )
+        wait_until(lambda: is_settled(handle), timeout=timeout, what=what, poll=0.05 if settled is not None else 0.2)
+        if settled is not None:
+            time.sleep(quiet)
+
     def run(fault: str | None) -> tuple[HandleT, int] | tuple[HandleT, int, ObservationT]:
         at_fault: ObservationT | None = None
         with tempfile.TemporaryDirectory() as scratch:
             marker = Path(scratch) / "fault"
-            with worker(fault, marker):
+            ready = Path(scratch) / "ready"
+            with worker(fault, marker, ready) as process:
                 # The broker is restored before the worker stops, whether the run settles or not.
                 with broker_restored(broker_url) if fault == BROKER_FULL and broker_url else nullcontext():
                     handle = send()
@@ -268,9 +290,13 @@ def worker_history(
                     elif settled is None:
                         # An idle worker proves nothing until the task has run: the broker can hand a message
                         # to the worker before the worker's own state shows it.
-                        wait_until(lambda: _ran(marker).exists(), timeout=timeout, what=f"{name}: the task never ran")
-                    wait_until(lambda: is_settled(handle), timeout=timeout, what=f"{name}: the task did not settle")
-                    time.sleep(quiet)
+                        wait_until(
+                            lambda: _ran(marker).exists(),
+                            timeout=timeout,
+                            what=f"{name}: the task never ran",
+                            poll=0.02,
+                        )
+                    wait_until_settled(handle, process, ready, f"{name}: the task did not settle")
             happened = fault_happened(marker)
         if fault is None:
             return handle, 0
@@ -281,12 +307,13 @@ def worker_history(
 
     def recover(handle: HandleT) -> None:
         # REAL PRODUCTION: the worker starting again, then running until the work is settled.
-        with worker():
-            if recovery is not None:
-                # REAL PRODUCTION: what the deployment runs besides the worker, such as its recovery sweep.
-                recovery(handle)
-            wait_until(lambda: is_settled(handle), timeout=timeout, what=f"{name}: recovery did not settle")
-            time.sleep(quiet)
+        with tempfile.TemporaryDirectory() as scratch:
+            ready = Path(scratch) / "ready"
+            with worker(ready=ready) as process:
+                if recovery is not None:
+                    # REAL PRODUCTION: what the deployment runs besides the worker, such as its recovery sweep.
+                    recovery(handle)
+                wait_until_settled(handle, process, ready, f"{name}: recovery did not settle")
 
     return ProcessHistory(
         name=name,
@@ -330,8 +357,8 @@ def _queues(application: Any, worker_args: Sequence[str]) -> tuple[str, ...]:
 IDLE_FOR = 1.0
 
 
-def _idle(app: str, node: str, worker_args: Sequence[str]) -> Callable[[Any], bool]:
-    """``settled`` for a history that names none: the worker idle at every reading for :data:`IDLE_FOR` seconds."""
+def _idle(app: str, node: str, worker_args: Sequence[str], *, idle_for: float = IDLE_FOR) -> Callable[[Any], bool]:
+    """``settled`` for a history that names none: the worker idle at every reading for ``idle_for`` seconds."""
     module, _, attribute = app.partition(":")
     application = getattr(importlib.import_module(module), attribute or "app")
     queues = _queues(application, worker_args)
@@ -339,11 +366,11 @@ def _idle(app: str, node: str, worker_args: Sequence[str]) -> Callable[[Any], bo
     def settled(_handle: Any) -> bool:
         # A message the broker has handed to the worker, but the worker has not read yet, shows nowhere: not in
         # the queue and not in the worker's state. Staying idle for a while is what rules it out.
-        deadline = time.monotonic() + IDLE_FOR
+        deadline = time.monotonic() + idle_for
         while worker_idle(application, node, queues):
             if time.monotonic() >= deadline:
                 return True
-            time.sleep(0.25)
+            time.sleep(0.2)
         return False
 
     return settled
@@ -361,11 +388,6 @@ def worker_idle(application: Any, node: str, queues: Sequence[str]) -> bool:
     """
     from kombu.exceptions import ChannelError
 
-    inspect = application.control.inspect(destination=[node], timeout=1.0)
-    for read in (inspect.active, inspect.reserved, inspect.scheduled):
-        replies = read()
-        if not replies or replies.get(node) != []:
-            return False
     with application.connection_for_read() as connection:
         channel = connection.default_channel
         for queue in queues:
@@ -375,6 +397,11 @@ def worker_idle(application: Any, node: str, queues: Sequence[str]) -> bool:
             except ChannelError:
                 # A queue never declared holds nothing.
                 continue
+        inspect = application.control.inspect(destination=[node], connection=connection, timeout=0.5, limit=1)
+        for read in (inspect.active, inspect.reserved, inspect.scheduled):
+            replies = read()
+            if not replies or replies.get(node) != []:
+                return False
     return True
 
 
@@ -611,6 +638,14 @@ def main(argv: Sequence[str]) -> None:
                 _ran(Path(marker)).touch()
 
         signals.task_postrun.connect(record_ran, weak=False)
+    ready = os.environ.get(_READY, "")
+    if ready:
+        from celery import signals
+
+        def record_ready(**_kwargs: Any) -> None:
+            Path(ready).touch()
+
+        signals.worker_ready.connect(record_ready, weak=False)
     setup = os.environ.get(_SETUP, "")
     if setup:
         from celery import signals
