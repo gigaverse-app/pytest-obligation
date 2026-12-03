@@ -257,7 +257,7 @@ def worker_history(
                 what=f"{name}: worker did not become ready",
                 poll=0.02,
             )
-        wait_until(lambda: is_settled(handle), timeout=timeout, what=what)
+        wait_until(lambda: is_settled(handle), timeout=timeout, what=what, poll=0.05 if settled is not None else 0.2)
         if settled is not None:
             time.sleep(quiet)
 
@@ -290,7 +290,12 @@ def worker_history(
                     elif settled is None:
                         # An idle worker proves nothing until the task has run: the broker can hand a message
                         # to the worker before the worker's own state shows it.
-                        wait_until(lambda: _ran(marker).exists(), timeout=timeout, what=f"{name}: the task never ran")
+                        wait_until(
+                            lambda: _ran(marker).exists(),
+                            timeout=timeout,
+                            what=f"{name}: the task never ran",
+                            poll=0.02,
+                        )
                     wait_until_settled(handle, process, ready, f"{name}: the task did not settle")
             happened = fault_happened(marker)
         if fault is None:
