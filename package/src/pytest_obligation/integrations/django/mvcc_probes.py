@@ -39,8 +39,10 @@ from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.postgresql.base import DatabaseWrapper
 from django.db.backends.postgresql.psycopg_any import sql as pg_sql
 
+from pytest_obligation._interleave import Interleaver
 from pytest_obligation.crash_histories import ExternalCall, _seam_hook
 from pytest_obligation.integrations.django.worker_connections import (
+    backend_pid,
     database_worker_connection,
     end_stalled_worker_sessions,
     worker_connection_wrapper,
@@ -70,14 +72,6 @@ class InterleaveResult(HarnessModel, Generic[FirstT, SecondT]):
     second: SecondT
     #: Whether PostgreSQL reported the second connection blocked on the first's lock while paused.
     second_blocked: bool = False
-
-
-def _backend_pid(using: str) -> int:
-    with connections[using].cursor() as cursor:
-        cursor.execute("SELECT pg_backend_pid()")
-        row = cursor.fetchone()
-        assert row is not None
-        return int(row[0])
 
 
 def _join_worker(thread: threading.Thread, wrappers: list[BaseDatabaseWrapper], timeout: float) -> None:
@@ -132,8 +126,9 @@ class _BoundedWorker(Generic[ResultT]):
                 lock_timeout_ms=timeout_ms,
                 idle_in_transaction_timeout_ms=timeout_ms,
             ):
-                self.wrappers.append(worker_connection_wrapper(using))
-                self.pids.append(_backend_pid(using))
+                wrapper = worker_connection_wrapper(using)
+                self.wrappers.append(wrapper)
+                self.pids.append(backend_pid(wrapper))
                 self.pid_ready.set()
                 self.results.append(operation())
         except BaseException as exc:  # noqa: BLE001
@@ -185,7 +180,7 @@ def probe_lock_wait_freshness(
     blocked = False
     try:
         with transaction.atomic(using=using):
-            holder_pid = _backend_pid(using)
+            holder_pid = backend_pid(database)
             lock_and_mutate()
             waiter_pid = worker.start_and_wait_pid(timeout)
             if waiter_pid is not None:
@@ -287,6 +282,8 @@ def probe_concurrent_column_edit(
 def _sql_text(sql: Any, raw_connection: Any) -> str:
     if isinstance(sql, pg_sql.Composable) and raw_connection is not None:
         return str(sql.as_string(raw_connection))
+    if isinstance(sql, (bytes, bytearray)):
+        return sql.decode("utf-8", errors="replace")
     return str(sql)
 
 
@@ -295,6 +292,7 @@ def _sql_predicate(match: SqlMatcher) -> Callable[[str], bool]:
         return match
     if isinstance(match, re.Pattern):
         return lambda text: match.search(text) is not None
+    assert match, "match string must be non-empty"
     needle = match.casefold()
     return lambda text: needle in text.casefold()
 
@@ -334,6 +332,93 @@ def _wait_for_second_or_block(
         probe_conn.close()
 
 
+class _SqlBoundaryInterleaver(Generic[SecondT]):
+    """Stateful ``execute_wrapper`` pausing ``first`` once at a matching SQL boundary."""
+
+    def __init__(
+        self,
+        database: BaseDatabaseWrapper,
+        second: Callable[[], SecondT],
+        *,
+        predicate: Callable[[str], bool],
+        when: Literal["before", "after"],
+        on_match: int,
+        using: str,
+        timeout: float,
+    ) -> None:
+        self._database = database
+        self._second = second
+        self._predicate = predicate
+        self._when = when
+        self._on_match = on_match
+        self._using = using
+        self._timeout = timeout
+        self.matches = 0
+        self.second_blocked = False
+        self.worker: _BoundedWorker[SecondT] | None = None
+        self.boundary_error: Exception | None = None
+
+    def _run_second(self) -> None:
+        deadline = time.monotonic() + self._timeout
+        self.worker = _BoundedWorker(
+            self._second, using=self._using, timeout=self._timeout, name="sql-interleave-second"
+        )
+        second_pid = self.worker.start_and_wait_pid(deadline - time.monotonic())
+        if second_pid is not None:
+            self.second_blocked = _wait_for_second_or_block(
+                self._database,
+                backend_pid(self._database),
+                second_pid,
+                self.worker.done,
+                deadline=deadline,
+            )
+            if not self.second_blocked and not self.worker.done.is_set():
+                raise TimeoutError(
+                    f"second() neither finished nor blocked on first() at the SQL boundary within {self._timeout:g}s"
+                )
+        if self.worker.errors:
+            raise self.worker.errors[0]
+
+    def _trigger_second(self) -> None:
+        try:
+            self._run_second()
+        except Exception as error:
+            # Application SQL retries may catch this; keep it so the caller still reports schedule failure.
+            self.boundary_error = error
+            raise
+
+    def __call__(
+        self,
+        execute: Callable[..., Any],
+        sql: Any,
+        params: Any,
+        many: bool,
+        context: dict[str, Any],
+    ) -> Any:
+        is_target = False
+        if self.worker is None and self._predicate(_sql_text(sql, self._database.connection)):
+            self.matches += 1
+            is_target = self.matches == self._on_match
+        if is_target and self._when == "before":
+            self._trigger_second()
+        result = execute(sql, params, many, context)
+        if is_target and self._when == "after":
+            self._trigger_second()
+        return result
+
+    def finish_worker(self) -> None:
+        if self.worker is None:
+            return
+        if self.boundary_error is not None:
+            # Primary boundary error is already captured; end any stalled session immediately
+            # rather than waiting a second full timeout or shadowing boundary_error.
+            if self.worker.thread.is_alive():
+                end_stalled_worker_sessions(self.worker.wrappers)
+                self.worker.thread.join(timeout=min(self._timeout, 2.0))
+            return
+        self.worker.join(self._timeout)
+
+
 def interleave_at_sql_boundary(
     first: Callable[[], FirstT],
     second: Callable[[], SecondT],
@@ -367,77 +452,34 @@ def interleave_at_sql_boundary(
     assert on_match >= 1, "on_match must be at least 1"
     assert timeout > 0, "timeout must be positive"
 
-    predicate = _sql_predicate(match)
-    matches = 0
-    second_blocked = False
-    worker: _BoundedWorker[SecondT] | None = None
-
-    boundary_error: Exception | None = None
-
-    def run_second() -> None:
-        nonlocal second_blocked, worker
-        deadline = time.monotonic() + timeout
-        worker = _BoundedWorker(second, using=using, timeout=timeout, name="sql-interleave-second")
-        second_pid = worker.start_and_wait_pid(deadline - time.monotonic())
-        if second_pid is not None:
-            second_blocked = _wait_for_second_or_block(
-                database,
-                database.connection.info.backend_pid,
-                second_pid,
-                worker.done,
-                deadline=deadline,
-            )
-            if not second_blocked and not worker.done.is_set():
-                raise TimeoutError(
-                    f"second() neither finished nor blocked on first() at the SQL boundary within {timeout:g}s"
-                )
-        if worker.errors:
-            raise worker.errors[0]
-
-    def trigger_second() -> None:
-        nonlocal boundary_error
-        try:
-            run_second()
-        except Exception as error:
-            # Application SQL retries may catch this. The requested schedule still failed.
-            boundary_error = error
-            raise
-
-    def wrapper(
-        execute: Callable[..., Any],
-        sql: Any,
-        params: Any,
-        many: bool,
-        context: dict[str, Any],
-    ) -> Any:
-        nonlocal matches
-        is_target = False
-        if worker is None and predicate(_sql_text(sql, database.connection)):
-            matches += 1
-            is_target = matches == on_match
-        if is_target and when == "before":
-            trigger_second()
-        result = execute(sql, params, many, context)
-        if is_target and when == "after":
-            trigger_second()
-        return result
-
+    interleaver = _SqlBoundaryInterleaver(
+        database,
+        second,
+        predicate=_sql_predicate(match),
+        when=when,
+        on_match=on_match,
+        using=using,
+        timeout=timeout,
+    )
     try:
-        with database.execute_wrapper(wrapper):
+        with database.execute_wrapper(interleaver):
             first_outcome = first()
     finally:
-        if worker is not None:
-            worker.join(timeout)
-    if boundary_error is not None:
-        raise boundary_error
-    if worker is not None and worker.errors:
-        raise worker.errors[0]
-    assert worker is not None, (
-        f"SQL boundary interleaver positive control failed: first() executed {matches} SQL statement(s) "
+        interleaver.finish_worker()
+    if interleaver.boundary_error is not None:
+        raise interleaver.boundary_error
+    if interleaver.worker is not None and interleaver.worker.errors:
+        raise interleaver.worker.errors[0]
+    assert interleaver.worker is not None, (
+        f"SQL boundary interleaver positive control failed: first() executed {interleaver.matches} SQL statement(s) "
         f"matching {match!r}, never reaching match {on_match}, so second() never ran"
     )
-    assert worker.results, "second() returned no result"
-    return InterleaveResult(first=first_outcome, second=worker.results[0], second_blocked=second_blocked)
+    assert interleaver.worker.results, "second() returned no result"
+    return InterleaveResult(
+        first=first_outcome,
+        second=interleaver.worker.results[0],
+        second_blocked=interleaver.second_blocked,
+    )
 
 
 def django_sql_interleaver(
@@ -447,7 +489,7 @@ def django_sql_interleaver(
     on_match: int = 1,
     using: str = DEFAULT_DB_ALIAS,
     timeout: float = 5.0,
-) -> Callable[[Callable[[], Any], Callable[[], Any]], tuple[Any, Any]]:
+) -> Interleaver:
     """
     Build a deterministic SQL-boundary interleaver for Profile B and Profile E bindings.
 
