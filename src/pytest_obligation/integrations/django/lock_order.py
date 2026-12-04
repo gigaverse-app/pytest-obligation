@@ -30,7 +30,7 @@ What it sees, and what it does not:
   thread that started recording. Release preserves acquired locks. Rollback to a
   savepoint preserves previously witnessed edges and restores locks held at entry; a block that fails to open (a nested
   ``durable=True``) is not counted; another alias's blocks are ignored.
-* Only statements Django generates with quoted identifiers, which is what the
+* In SQL mode, only statements Django generates with quoted identifiers, which is what the
   ORM emits. Hand-written SQL is classified only when it quotes its tables
   (``FOR UPDATE OF`` may name an unquoted alias). Leading comments
   (sqlcommenter's, for one) are skipped as PostgreSQL skips them.
@@ -44,54 +44,101 @@ What it sees, and what it does not:
   comments are skipped.
 * A lock taken with ``SKIP LOCKED`` or ``NOWAIT`` never waits, so no edge leads
   into a table every lock of which in the transaction was taken that way.
-* Exclusive row locks only. ``FOR SHARE``, ``FOR KEY SHARE`` and ``LOCK TABLE``
-  are not recorded, though they can take part in a deadlock too.
-* Row locks a trigger or a function takes are invisible: they are not in the statement.
-* One process. :data:`LOCK_ORDER_LEDGER` holds what this process recorded, so under
-  ``pytest-xdist`` two tests on different workers that lock in opposite orders are
-  never compared; run the tests that share rows on one worker to compare them.
+* Exclusive row locks only in default ``mode="sql"``. Pass ``mode="pg_locks"``
+  (or use the ``lock_order_pg_locks`` fixture) on PostgreSQL to observe every
+  non-``AccessShareLock`` relation lock held in ``pg_locks`` after each
+  statement inside a transaction on persistent user tables — including locks acquired by triggers,
+  database functions, foreign-key checks, ``FOR SHARE``, ``LOCK TABLE``, and
+  unquoted SQL. Each snapshot shows relation locks. It cannot identify individual
+  locked rows or order multiple relations first seen in the same statement.
+  Start recording before the transaction acquires its locks. Non-public table
+  names include their schema so transactions on separate relations stay distinct.
+* Cross-worker under ``pytest-xdist``: sequences accepted by
+  :func:`recording_against_the_ledger` (and the ``lock_order`` /
+  ``lock_order_pg_locks`` fixtures) are also forwarded through pytest test
+  reports to the controller, which checks the merged lock-order graph at
+  session end so opposite lock orders on different workers still fail the run.
 
-The locking statements recorded are PostgreSQL's ``FOR [NO KEY] UPDATE [OF ...]``,
-``UPDATE [ONLY]``, ``DELETE FROM [ONLY]``, ``MERGE`` and ``INSERT ... ON CONFLICT
-DO UPDATE``. A plain ``INSERT`` locks only the rows it creates, which no other
-transaction can see yet, so it is not recorded; it can still wait on another
-transaction's uncommitted row with the same unique key, and that wait is not
-recorded either.
+The locking statements recorded in ``mode="sql"`` are PostgreSQL's
+``FOR [NO KEY] UPDATE [OF ...]``, ``UPDATE [ONLY]``, ``DELETE FROM [ONLY]``,
+``MERGE`` and ``INSERT ... ON CONFLICT DO UPDATE``. A plain ``INSERT`` locks
+only the rows it creates, which no other transaction can see yet, so it is not
+recorded in ``mode="sql"``; it can still wait on another transaction's
+uncommitted row with the same unique key, and that wait is not recorded either.
 """
 
 import re
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from graphlib import CycleError, TopologicalSorter
-from itertools import pairwise
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
 import pytest
 from django.db import DEFAULT_DB_ALIAS, connections
+from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.postgresql.psycopg_any import sql as pg_sql
 from pydantic import PrivateAttr
 
 from pytest_obligation.integrations._internal.postgres_sql import blank_literals_and_comments
 from pytest_obligation.integrations._internal.postgres_sql import closing_parenthesis as _closing_parenthesis
-from pytest_obligation.integrations.django.writes import leading_keyword, statement_text
+from pytest_obligation.integrations.django.writes import leading_keyword, require_postgresql, statement_text
+from pytest_obligation.lock_order import LockSequence, assert_consistent_lock_order, record_lock_sequences
 from pytest_obligation.models import HarnessModel, MutableHarnessModel
 
-_LOCKING_SELECT = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b", re.IGNORECASE)
-_LOCK_OF = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\s+OF\s+((?:(?:\"[^\"]+\"|\w+)(?:\s*,\s*)?)+)", re.IGNORECASE)
+LockOrderMode = Literal["sql", "pg_locks"]
+
+_PG_LOCKS_QUERY = """
+SELECT DISTINCT n.nspname,
+       c.relname,
+       pg_catalog.pg_table_is_visible(c.oid) AS is_visible
+FROM pg_catalog.pg_locks l
+JOIN pg_catalog.pg_class c ON c.oid = l.relation
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE l.pid = pg_catalog.pg_backend_pid()
+  AND l.locktype = 'relation'
+  AND l.granted
+  AND c.relkind IN ('r', 'p')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_temp_%'
+  AND l.mode <> 'AccessShareLock'
+ORDER BY 1, 2
+"""
+
+_UPDATE_STRENGTH = r"(?:NO\s+KEY\s+)?UPDATE"
+_ALL_STRENGTHS = rf"(?:{_UPDATE_STRENGTH}|(?:KEY\s+)?SHARE)"
+_LOCKING_SELECT = re.compile(rf"\bFOR\s+{_UPDATE_STRENGTH}\b", re.IGNORECASE)
+_PG_LOCKING_SELECT = re.compile(rf"\bFOR\s+{_ALL_STRENGTHS}\b", re.IGNORECASE)
+_LOCK_OF = re.compile(rf'\bFOR\s+{_ALL_STRENGTHS}\s+OF\s+((?:(?:"[^"]+"|\w+)(?:\s*,\s*)?)+)', re.IGNORECASE)
 _WITHOUT_WAITING = re.compile(r"\b(?:SKIP\s+LOCKED|NOWAIT)\b", re.IGNORECASE)
 _NAME = re.compile(r"\"([^\"]+)\"|(\w+)")
 #: A table in FROM or JOIN, with the alias the statement gives it, if any.
-_FROM_OR_JOIN = re.compile(
-    r"\b(?:FROM|JOIN)\s+(?:ONLY\s+)?\"([^\"]+)\"(?:\s+(?:AS\s+)?(?!(?:ON|WHERE|INNER|LEFT|RIGHT|FULL|CROSS|JOIN|"
+_TABLE_ALIAS = (
+    r"(?:\s+(?:AS\s+)?(?!(?:ON|WHERE|INNER|LEFT|RIGHT|FULL|CROSS|JOIN|"
     r"GROUP|ORDER|LIMIT|FOR|USING|NATURAL|LATERAL|WINDOW|HAVING|UNION|EXCEPT|INTERSECT|OFFSET|FETCH)\b)"
-    r"(\"[^\"]+\"|\w+))?",
+    r'("[^"]+"|\w+))?'
+)
+_FROM_OR_JOIN = re.compile(r'\b(?:FROM|JOIN)\s+(?:ONLY\s+)?("[^"]+")' + _TABLE_ALIAS, re.IGNORECASE)
+_IDENTIFIER = r'(?:"(?:[^"]|"")+"|[\w$]+)'
+_PG_RELATION = rf"(?:{_IDENTIFIER}\s*\.\s*)?{_IDENTIFIER}"
+_PG_RELATION_GROUPS = rf"(?:({_IDENTIFIER})\s*\.\s*)?({_IDENTIFIER})"
+_PG_FROM_OR_JOIN = re.compile(
+    rf"\b(?:FROM|JOIN)\s+(?:ONLY\s+)?{_PG_RELATION_GROUPS}(?![.\w$])" + _TABLE_ALIAS, re.IGNORECASE
+)
+_PG_LOCK_TABLE = re.compile(
+    rf"LOCK\s+(?:TABLE\s+)?((?:(?:ONLY\s+)?{_PG_RELATION}\s*,\s*)*(?:ONLY\s+)?{_PG_RELATION})(?=\s|;|$)",
     re.IGNORECASE,
 )
+_PG_LOCK_TARGET = re.compile(rf"(?:ONLY\s+)?{_PG_RELATION_GROUPS}", re.IGNORECASE)
 _UPDATE = re.compile(r"UPDATE\s+(?:ONLY\s+)?\"([^\"]+)\"", re.IGNORECASE)
 _DELETE = re.compile(r"DELETE\s+FROM\s+(?:ONLY\s+)?\"([^\"]+)\"", re.IGNORECASE)
 _MERGE = re.compile(r"MERGE\s+INTO\s+(?:ONLY\s+)?\"([^\"]+)\"", re.IGNORECASE)
 _UPSERT = re.compile(r"INSERT\s+INTO\s+\"([^\"]+)\".*\bON\s+CONFLICT\b.*\bDO\s+UPDATE\b", re.IGNORECASE | re.DOTALL)
+_PG_UPDATE = re.compile(rf"UPDATE\s+(?:ONLY\s+)?{_PG_RELATION_GROUPS}", re.IGNORECASE)
+_PG_DELETE = re.compile(rf"DELETE\s+FROM\s+(?:ONLY\s+)?{_PG_RELATION_GROUPS}", re.IGNORECASE)
+_PG_MERGE = re.compile(rf"MERGE\s+INTO\s+(?:ONLY\s+)?{_PG_RELATION_GROUPS}", re.IGNORECASE)
+_PG_UPSERT = re.compile(
+    rf"INSERT\s+INTO\s+{_PG_RELATION_GROUPS}.*\bON\s+CONFLICT\b.*\bDO\s+UPDATE\b", re.IGNORECASE | re.DOTALL
+)
 _SUBQUERY = re.compile(r"\(\s*SELECT\b", re.IGNORECASE)
 _WITH = re.compile(r"WITH\s+(?:RECURSIVE\s+)?", re.IGNORECASE)
 #: A common table expression up to its body's opening parenthesis:
@@ -115,6 +162,36 @@ class RowLock(HarnessModel):
     waits: bool = True
 
 
+class _TableLock(NamedTuple):
+    """Structured SQL lock target with optional schema qualification."""
+
+    schema: str | None
+    name: str
+    waits: bool = True
+
+    @property
+    def identity(self) -> str:
+        return self.name if self.schema is None or self.schema == "public" else f"{self.schema}.{self.name}"
+
+
+class _HeldRelation(NamedTuple):
+    """One persistent user relation currently locked in PostgreSQL ``pg_locks``."""
+
+    schema: str
+    name: str
+    visible: bool
+
+    @property
+    def identity(self) -> str:
+        # Public relations keep their unquoted relname so sql and pg_locks modes share one identity.
+        return self.name if self.schema == "public" else f"{self.schema}.{self.name}"
+
+    def matches(self, schema: str | None, name: str) -> bool:
+        if self.name != name:
+            return False
+        return self.schema == schema if schema is not None else self.visible
+
+
 def locked_tables(sql: str) -> tuple[str, ...]:
     """Tables whose rows this statement locks, in the order the statement names them."""
     return _distinct([lock.table for lock in row_locks(sql)])
@@ -127,35 +204,62 @@ def row_locks(sql: str) -> tuple[RowLock, ...]:
     ``SKIP LOCKED`` and ``NOWAIT`` never wait for a lock another transaction
     holds, so a transaction taking one cannot be the one a deadlock leaves waiting.
     """
-    return tuple(_locks(blank_literals_and_comments(statement_text(sql))))
+    return tuple(
+        RowLock(table=lock.identity, waits=lock.waits)
+        for lock in _locks(blank_literals_and_comments(statement_text(sql)))
+    )
 
 
-def _locks(text: str) -> list[RowLock]:
+def _locks(text: str, *, pg_locks: bool = False) -> list[_TableLock]:
+    if pg_locks and (explicit := _PG_LOCK_TABLE.match(text)):
+        waits = not re.search(r"\bNOWAIT\s*;?\s*$", text[explicit.end() :], re.IGNORECASE)
+        return [
+            _TableLock(schema=_unquoted(schema) if schema else None, name=_unquoted(name), waits=waits)
+            for schema, name in _PG_LOCK_TARGET.findall(explicit[1])
+        ]
     if _WITH.match(text):
-        return _locked_by_ctes(text)
-    subqueries = [lock for body in _subquery_bodies(text) for lock in _locks(body)]
-    for pattern in (_UPDATE, _DELETE, _MERGE):
+        return _locked_by_ctes(text, pg_locks=pg_locks)
+    subqueries = [lock for body in _subquery_bodies(text) for lock in _locks(body, pg_locks=pg_locks)]
+    dml_patterns = (_PG_UPDATE, _PG_DELETE, _PG_MERGE, _PG_UPSERT) if pg_locks else (_UPDATE, _DELETE, _MERGE, _UPSERT)
+    for pattern in dml_patterns:
         if match := pattern.match(text):
-            return [*subqueries, RowLock(table=match.group(1))]
-    if match := _UPSERT.match(text):
-        # The conflicting row is locked for the update, waiting for another transaction's.
-        return [*subqueries, RowLock(table=match.group(1))]
+            if pg_locks:
+                schema, name = match.group(1), match.group(2)
+                return [*subqueries, _TableLock(schema=_unquoted(schema) if schema else None, name=_unquoted(name))]
+            # The conflicting row in an upsert or targeted DML row waits on another transaction's lock.
+            return [*subqueries, _TableLock(schema=None, name=match.group(1))]
     top_level = _outside_parentheses(text)
-    if not _LOCKING_SELECT.search(top_level):
+    locking_select = _PG_LOCKING_SELECT if pg_locks else _LOCKING_SELECT
+    if not locking_select.search(top_level):
         return subqueries
     waits = not _WITHOUT_WAITING.search(top_level)
-    tables = _FROM_OR_JOIN.findall(top_level)
-    if scoped := _LOCK_OF.search(top_level):
-        aliases = {_unquoted(alias) or table: table for table, alias in tables} | {table: table for table, _ in tables}
-        named = [quoted or bare for quoted, bare in _NAME.findall(scoped.group(1))]
-        chosen = [aliases.get(name, name) for name in named]
+    if pg_locks:
+        relations = [
+            (_unquoted(schema) if schema else None, _unquoted(name), _unquoted(alias) if alias else "")
+            for schema, name, alias in _PG_FROM_OR_JOIN.findall(top_level)
+        ]
     else:
-        chosen = [table for table, _ in tables]
-    return [*subqueries, *(RowLock(table=table, waits=waits) for table in _distinct(chosen))]
+        relations = [
+            (None, _unquoted(name), _unquoted(alias) if alias else "")
+            for name, alias in _FROM_OR_JOIN.findall(top_level)
+        ]
+    if scoped := _LOCK_OF.search(top_level):
+        by_alias = {name: (schema, name) for schema, name, _ in relations} | {
+            alias or name: (schema, name) for schema, name, alias in relations
+        }
+        named = [quoted or bare.translate(_ASCII_LOWER) for quoted, bare in _NAME.findall(scoped.group(1))]
+        chosen = [by_alias.get(name, (None, name)) for name in named]
+    else:
+        chosen = [(schema, name) for schema, name, _ in relations]
+    seen: list[tuple[str | None, str]] = []
+    for target in chosen:
+        if target not in seen:
+            seen.append(target)
+    return [*subqueries, *(_TableLock(schema=schema, name=name, waits=waits) for schema, name in seen)]
 
 
 def _unquoted(name: str) -> str:
-    return name[1:-1] if name.startswith('"') else name
+    return name[1:-1].replace('""', '"') if name.startswith('"') else name.translate(_ASCII_LOWER)
 
 
 def _subquery_bodies(text: str) -> list[str]:
@@ -171,21 +275,21 @@ def _subquery_bodies(text: str) -> list[str]:
     return bodies
 
 
-def _locked_by_ctes(text: str) -> list[RowLock]:
+def _locked_by_ctes(text: str, *, pg_locks: bool) -> list[_TableLock]:
     """A ``WITH`` statement: each common table expression's locks in order, then the statement they feed."""
     with_clause = _WITH.match(text)
     assert with_clause is not None
-    locked: list[RowLock] = []
+    locked: list[_TableLock] = []
     position = with_clause.end()
     while head := _CTE_HEAD.match(text, position):
         end = _closing_parenthesis(text, head.end())
-        locked.extend(_locks(text[head.end() : end].strip()))
+        locked.extend(_locks(text[head.end() : end].strip(), pg_locks=pg_locks))
         position = end + 1
         comma = _CTE_SEPARATOR.match(text, position)
         if comma is None:
             break
         position = comma.end()
-    locked.extend(_locks(text[position:].strip()))
+    locked.extend(_locks(text[position:].strip(), pg_locks=pg_locks))
     return locked
 
 
@@ -217,29 +321,35 @@ def _outside_parentheses(sql: str) -> str:
     return "".join(kept)
 
 
-class LockSequence(HarnessModel):
-    """Distinct tables in first-lock order within one outermost transaction."""
-
-    label: str
-    tables: tuple[str, ...]
-    #: Tables every lock of which, in this transaction, was taken without waiting (``SKIP LOCKED``,
-    #: ``NOWAIT``): the transaction never waits for them, so no edge leads into them.
-    without_waiting: frozenset[str] = frozenset()
-    #: Members first seen in one statement have no observed acquisition order within that group.
-    unordered_groups: tuple[frozenset[str], ...] = ()
-
-
 #: Sequences recorded by the ``lock_order`` fixture in this process, so a later
 #: test's transactions are checked against earlier ones.
 LOCK_ORDER_LEDGER: list[LockSequence] = []
+_DEFAULT_LEDGER = LOCK_ORDER_LEDGER
 
 
-def _postgres_in_transaction(database: Any) -> bool:
-    """Whether a PostgreSQL driver connection currently has an open server-side transaction."""
+def _postgres_transaction_status(database: BaseDatabaseWrapper) -> int:
+    """PostgreSQL driver transaction status (0=IDLE, 1=ACTIVE, 2=INTRANS, 3=INERROR)."""
     raw = getattr(database, "connection", None)
     info = getattr(raw, "info", None)
     status = getattr(info, "transaction_status", 0)
-    return isinstance(status, int) and status != 0
+    return int(status) if isinstance(status, int) else 0
+
+
+def _postgres_in_transaction(database: BaseDatabaseWrapper) -> bool:
+    """Whether a PostgreSQL driver connection currently has an open server-side transaction."""
+    return _postgres_transaction_status(database) != 0
+
+
+def _held_relation_locks(database: BaseDatabaseWrapper) -> tuple[_HeldRelation, ...]:
+    """Non-read relation locks currently held by this backend in PostgreSQL ``pg_locks``."""
+    raw = database.connection
+    assert raw is not None, "an executing Django statement must have an open PostgreSQL connection"
+    with raw.cursor() as cursor:
+        cursor.execute(_PG_LOCKS_QUERY)
+        return tuple(
+            _HeldRelation(schema=schema, name=name, visible=bool(visible))
+            for schema, name, visible in cursor.fetchall()
+        )
 
 
 class LockOrderRecorder(MutableHarnessModel):
@@ -247,6 +357,7 @@ class LockOrderRecorder(MutableHarnessModel):
 
     label: str
     using: str = DEFAULT_DB_ALIAS
+    mode: LockOrderMode = "sql"
     sequences: list[LockSequence] = []
     # Only acquisitions still held can precede a later lock. Savepoints index this history.
     _held: list[tuple[RowLock, ...]] = PrivateAttr(default_factory=list)
@@ -279,7 +390,7 @@ class LockOrderRecorder(MutableHarnessModel):
         self._savepoints.clear()
 
     def _savepoint(self, command: str, identifier: str) -> None:
-        name = identifier[1:-1].replace('""', '"') if identifier.startswith('"') else identifier.translate(_ASCII_LOWER)
+        name = _unquoted(identifier)
         # PostgreSQL clips identifiers at its byte limit on a character boundary.
         limit = connections[self.using].ops.max_name_length()
         name = name.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
@@ -296,6 +407,35 @@ class LockOrderRecorder(MutableHarnessModel):
             del self._savepoints[index + 1 :]
         else:
             del self._savepoints[max(0, index) :]
+
+    def _observe_pg_locks(self, database: BaseDatabaseWrapper, text: str) -> tuple[RowLock, ...]:
+        if _postgres_transaction_status(database) != 2:
+            return tuple(
+                RowLock(table=lock.identity, waits=lock.waits)
+                for lock in _locks(blank_literals_and_comments(statement_text(text)), pg_locks=True)
+            )
+        held_now = _held_relation_locks(database)
+        if not held_now:
+            return ()
+        known = {lock.table for step in self._held for lock in step}
+        already_waiting = {lock.table for step in self._held for lock in step if lock.waits}
+        # Fast path: every held relation is already recorded as waiting, so SQL scanning cannot change state.
+        if all(rel.identity in already_waiting for rel in held_now):
+            return ()
+        sql_locks = _locks(blank_literals_and_comments(statement_text(text)), pg_locks=True)
+        non_waiting = [(lock.schema, lock.name) for lock in sql_locks if not lock.waits]
+        waiting = [(lock.schema, lock.name) for lock in sql_locks if lock.waits]
+        observed: list[RowLock] = []
+        for rel in held_now:
+            identity = rel.identity
+            if identity in already_waiting:
+                continue
+            is_waiting = any(rel.matches(schema, name) for schema, name in waiting)
+            is_non_waiting = any(rel.matches(schema, name) for schema, name in non_waiting)
+            # A later waiting acquisition clears the exemption from an earlier SKIP LOCKED / NOWAIT.
+            if identity not in known or is_waiting:
+                observed.append(RowLock(table=identity, waits=is_waiting or not is_non_waiting))
+        return tuple(observed)
 
     def __call__(
         self,
@@ -322,7 +462,7 @@ class LockOrderRecorder(MutableHarnessModel):
             finally:
                 self.finish()
         result = execute(sql, params, many, context)
-        locks = row_locks(text)
+        locks = self._observe_pg_locks(database, text) if self.mode == "pg_locks" else row_locks(text)
         if locks:
             self._held.append(locks)
             if database.get_autocommit() and not _postgres_in_transaction(database):
@@ -331,13 +471,24 @@ class LockOrderRecorder(MutableHarnessModel):
 
 
 @contextmanager
-def record_lock_order(label: str, using: str = DEFAULT_DB_ALIAS) -> Iterator[LockOrderRecorder]:
+def record_lock_order(
+    label: str, using: str = DEFAULT_DB_ALIAS, *, mode: LockOrderMode = "sql"
+) -> Iterator[LockOrderRecorder]:
     """Record successful statements until the owning connection commits or rolls back.
 
     A Django atomic block inside a manual transaction only releases a savepoint.
     Observing the connection's boundaries keeps its locks with that outer transaction.
+    Pass ``mode="pg_locks"`` on PostgreSQL to snapshot real held locks from
+    ``pg_locks`` after each statement (catching triggers, functions, FK parent
+    locks, ``FOR SHARE``, ``LOCK TABLE``, and unquoted SQL).
     """
-    recorder = LockOrderRecorder(label=label, using=using)
+    if mode == "pg_locks":
+        require_postgresql(using, "pg_locks lock-order recording", "it queries PostgreSQL pg_locks")
+        recorder = LockOrderRecorder(label=label, using=using, mode=mode)
+    elif mode == "sql":
+        recorder = LockOrderRecorder(label=label, using=using)
+    else:
+        raise ValueError(f"unknown lock-order mode {mode!r}")
     target = connections[using]
     original_set_autocommit = target.set_autocommit
 
@@ -366,44 +517,26 @@ def record_lock_order(label: str, using: str = DEFAULT_DB_ALIAS) -> Iterator[Loc
             recorder.finish()
 
 
-def assert_consistent_lock_order(sequences: Iterable[LockSequence]) -> None:
-    """Every pair of tables must be locked in one global order across all recorded transactions."""
-    witness: dict[tuple[str, str], LockSequence] = {}
-    # A table's predecessors: every table some transaction locked before it.
-    graph = TopologicalSorter[str]()
-    for sequence in sequences:
-        for index, first in enumerate(sequence.tables):
-            for second in sequence.tables[index + 1 :]:
-                if second in sequence.without_waiting:
-                    continue  # never waited for, so this transaction cannot be stuck waiting on it
-                if any(first in group and second in group for group in sequence.unordered_groups):
-                    continue
-                witness.setdefault((first, second), sequence)
-                graph.add(second, first)
-    try:
-        graph.prepare()
-    except CycleError as error:
-        # Each node of the reported cycle precedes the next; the first is repeated at the end.
-        cycle: list[str] = error.args[1]
-        lines = [f"  {first} -> {second}  (in {witness[(first, second)].label})" for first, second in pairwise(cycle)]
-        raise AssertionError(
-            "inconsistent row-lock order; these transactions can deadlock each other:\n" + "\n".join(lines)
-        ) from None
-
-
 @contextmanager
-def recording_against_the_ledger(label: str, using: str = DEFAULT_DB_ALIAS) -> Iterator[LockOrderRecorder]:
+def recording_against_the_ledger(
+    label: str, using: str = DEFAULT_DB_ALIAS, *, mode: LockOrderMode = "sql"
+) -> Iterator[LockOrderRecorder]:
     """
     Record, then check what was recorded against every sequence recorded before it.
 
     A later test that reverses an earlier one fails, naming both. Only sequences
-    that pass join :data:`LOCK_ORDER_LEDGER`: a rejected cycle kept there would
+    that pass join :data:`LOCK_ORDER_LEDGER` (and are forwarded to the pytest
+    controller for cross-xdist validation): a rejected cycle kept there would
     fail every later test that checks against it.
     """
-    with record_lock_order(label, using) as recorder:
+    with record_lock_order(label, using, mode=mode) as recorder:
         yield recorder
+    if not recorder.sequences:
+        return
     assert_consistent_lock_order([*LOCK_ORDER_LEDGER, *recorder.sequences])
     LOCK_ORDER_LEDGER.extend(recorder.sequences)
+    if LOCK_ORDER_LEDGER is _DEFAULT_LEDGER:
+        record_lock_sequences(recorder.sequences)
 
 
 @pytest.fixture
@@ -412,7 +545,21 @@ def lock_order(request: pytest.FixtureRequest) -> Iterator[LockOrderRecorder]:
     Record this test's row-lock order and check it against every sequence recorded so far.
 
     Opt in from any test that drives a production path sharing rows with other
-    production paths; the check runs when the test finishes.
+    production paths; the check runs when the test finishes and merges across
+    ``pytest-xdist`` workers at session end.
     """
     with recording_against_the_ledger(request.node.nodeid) as recorder:
+        yield recorder
+
+
+@pytest.fixture
+def lock_order_pg_locks(request: pytest.FixtureRequest) -> Iterator[LockOrderRecorder]:
+    """
+    Like :func:`lock_order`, using PostgreSQL ``pg_locks`` snapshots after each statement.
+
+    Catches locks invisible to SQL text classification — triggers, database
+    functions, foreign-key parent checks, ``FOR SHARE``, ``LOCK TABLE``, and
+    unquoted SQL — and merges across ``pytest-xdist`` workers at session end.
+    """
+    with recording_against_the_ledger(request.node.nodeid, mode="pg_locks") as recorder:
         yield recorder
