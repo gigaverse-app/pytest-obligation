@@ -9,6 +9,7 @@ longer rolls back proves nothing about the handoff being rolled back.
 
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -113,9 +114,9 @@ def test_literal_liveness_check_skips_transaction_probe(monkeypatch: pytest.Monk
     probed: list[str] = []
     original_run = writes._run
 
-    def spy_run(database: Any, sql: str, *, fetch: bool = False) -> Any:
+    def spy_run(database: Any, sql: str, **kwargs: Any) -> Any:
         probed.append(sql)
-        return original_run(database, sql, fetch=fetch)
+        return original_run(database, sql, **kwargs)
 
     monkeypatch.setattr(writes, "_run", spy_run)
     with django_worker_killer(None) as worker, connection.cursor() as cursor:
@@ -285,27 +286,94 @@ def test_a_do_block_inside_the_callers_transaction_is_not_a_commit() -> None:
     assert _status(pk) == Status.COMPLETE
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="known gap: CALL may commit inside its procedure, so it cannot be wrapped in a one-statement "
-    "transaction, and its status reports CALL whatever it wrote",
-)
+@contextmanager
+def _procedure(signature: str, definition: str) -> Iterator[None]:
+    with connection.cursor() as cursor:
+        cursor.execute(f"CREATE PROCEDURE {signature} {definition}")
+    try:
+        yield
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute(f"DROP PROCEDURE {signature}")
+
+
 def test_a_write_in_a_called_procedure_counts_as_a_commit() -> None:
     pk = _running()
     table = ref.LifecycleAttempt._meta.db_table
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "CREATE PROCEDURE due_work_harness_complete(attempt_id bigint) LANGUAGE sql AS "
-            f"$$ UPDATE {table} SET status = 'complete' WHERE id = attempt_id $$"
-        )
-    try:
+    with _procedure(
+        "due_work_harness_complete(attempt_id bigint)",
+        f"LANGUAGE sql AS $$ UPDATE {table} SET status = 'complete' WHERE id = attempt_id $$",
+    ):
         with django_worker_killer(None) as worker, connection.cursor() as cursor:
-            cursor.execute("CALL due_work_harness_complete(%s)", [pk])
+            cursor.execute("/* leading comment */ CALL public.due_work_harness_complete(%s)", [pk])
         assert _status(pk) == Status.COMPLETE
         assert worker.commits == 1
-    finally:
-        with connection.cursor() as cursor:
-            cursor.execute("DROP PROCEDURE due_work_harness_complete(bigint)")
+
+
+def test_a_read_only_called_procedure_does_not_count_as_a_commit() -> None:
+    pk = _running()
+    with _procedure(
+        "due_work_harness_double(IN value integer, OUT doubled integer)",
+        "LANGUAGE plpgsql AS $$ BEGIN doubled := value * 2; END $$",
+    ):
+        with django_worker_killer(None) as worker, connection.cursor() as cursor:
+            cursor.execute("CALL due_work_harness_double(%s, NULL)", [21])
+            row = cursor.fetchone()
+        assert row == (42,)
+        assert _status(pk) == Status.RUNNING
+        assert worker.commits == 0
+
+
+def test_a_self_committing_called_procedure_counts_as_a_commit() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with _procedure(
+        "due_work_harness_two_step(attempt_id bigint)",
+        f"LANGUAGE plpgsql AS $$ BEGIN UPDATE {table} SET status = 'retryable_failed' WHERE id = attempt_id; "
+        f"COMMIT; UPDATE {table} SET status = 'complete' WHERE id = attempt_id; END $$",
+    ):
+        with django_worker_killer(None) as worker, connection.cursor() as cursor:
+            cursor.execute("CALL due_work_harness_two_step(%s)", [pk])
+        assert _status(pk) == Status.COMPLETE
+        assert worker.commits == 1
+
+
+def test_a_self_committing_read_only_called_procedure_does_not_count_as_a_commit() -> None:
+    pk = _running()
+    with _procedure(
+        "due_work_harness_noop_commit()",
+        "LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; COMMIT; PERFORM 2; END $$",
+    ):
+        with django_worker_killer(None) as worker, connection.cursor() as cursor:
+            cursor.execute("CALL due_work_harness_noop_commit()")
+        assert _status(pk) == Status.RUNNING
+        assert worker.commits == 0
+
+
+def test_a_called_procedure_inside_the_callers_transaction_is_not_a_separate_commit() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with _procedure(
+        "due_work_harness_in_tx(attempt_id bigint)",
+        f"LANGUAGE sql AS $$ UPDATE {table} SET status = 'complete' WHERE id = attempt_id $$",
+    ):
+        with django_worker_killer(None) as worker:
+            with transaction.atomic(), connection.cursor() as cursor:
+                cursor.execute("CALL due_work_harness_in_tx(%s)", [pk])
+            assert worker.commits == 1
+        assert _status(pk) == Status.COMPLETE
+
+
+def test_killing_on_a_called_procedure_commits_its_write_then_kills_the_worker() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with _procedure(
+        "due_work_harness_kill_after(attempt_id bigint)",
+        f"LANGUAGE sql AS $$ UPDATE {table} SET status = 'complete' WHERE id = attempt_id $$",
+    ):
+        with pytest.raises(WorkerDied), django_worker_killer(1), connection.cursor() as cursor:
+            cursor.execute("CALL due_work_harness_kill_after(%s)", [pk])
+        assert _status(pk) == Status.COMPLETE
 
 
 def _executor_threads() -> set[threading.Thread]:
