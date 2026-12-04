@@ -397,3 +397,53 @@ def test_replacing_a_previously_read_table_with_a_writing_view_keeps_the_crash_p
         finally:
             cursor.execute("DROP FUNCTION IF EXISTS observer_receipt() CASCADE")
             cursor.execute("DROP TABLE IF EXISTS observer_original, observer_relation")
+
+
+def test_django_worker_killer_records_sql_and_call_site_provenance() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with django_worker_killer(None) as worker:
+        # Rolled-back transaction writes must not bleed into the next commit's provenance.
+        with transaction.atomic():
+            ref.LifecycleAttempt.objects.create(status=Status.RUNNING)
+            transaction.set_rollback(True)
+        # Autocommit UPDATE
+        ref.LifecycleAttempt.objects.filter(pk=pk).update(status=Status.COMPLETE)
+        # Explicit transaction COMMIT
+        with transaction.atomic():
+            ref.LifecycleAttempt.objects.filter(pk=pk).update(status=Status.RUNNING)
+            ref.LifecycleAttempt.objects.create(status=Status.COMPLETE)
+        # SQL function write in autocommit
+        with connection.cursor() as cursor:
+            cursor.execute(f"SELECT {ref.FAIL_ATTEMPT_FUNCTION}(%s)", [pk])
+    assert worker.commits == 3
+    assert f"UPDATE {table}" in worker.commit_provenance[1]
+    assert "test_django_worker_killer_records_sql_and_call_site_provenance" in worker.commit_provenance[1]
+    assert f"UPDATE {table}, INSERT {table}" in worker.commit_provenance[2]
+    assert f"SELECT {ref.FAIL_ATTEMPT_FUNCTION}(...)" in worker.commit_provenance[3]
+
+
+def test_django_histories_diverged_reports_commit_provenance() -> None:
+    from pytest_obligation.crash_histories import HistoriesDiverged, assert_crash_at_every_commit_converges
+    from pytest_obligation.host import hosted
+    from pytest_obligation.integrations.django import django_host
+
+    table = ref.LifecycleAttempt._meta.db_table
+
+    def observe(pk: int) -> tuple[str, tuple[str, ...]]:
+        attempt = ref.LifecycleAttempt.objects.get(pk=pk)
+        return (attempt.status, tuple(attempt.successors.order_by("pk").values_list("status", flat=True)))
+
+    history = HandoffHistory(
+        name="split failure",
+        arrange=_running,
+        transition=ref.fail_attempt_with_split_handoff,
+        observe=observe,
+    )
+    with hosted(django_host(production_packages={ref.__name__})), pytest.raises(HistoriesDiverged) as error:
+        assert_crash_at_every_commit_converges(ref.RETRY_DELIVERY, history)
+    message = str(error.value)
+    assert "'worker died after commit 1': ('retryable_failed', ())" in message
+    assert "Boundary provenance:" in message
+    assert f"worker died after commit 1: UPDATE {table} at {ref.__name__}:" in message
+    assert "in classify_retryable_failure" in message

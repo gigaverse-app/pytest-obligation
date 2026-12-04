@@ -487,3 +487,47 @@ def test_double_fault_requires_the_original_transition_fault_on_replay(ledger_ho
         pytest.raises(AssertionError, match="the reply to commit 1 was lost.*did not reproduce the transition fault"),
     ):
         assert_crash_at_every_commit_converges(ref.SPLIT_RECLAIMING_RECOVERY_DELIVERY, history)
+
+
+def test_histories_diverged_includes_boundary_provenance_without_changing_findings_keys(ledger_host: Host) -> None:
+    # External-call deaths include seam provenance automatically while keeping labels exact.
+    with pytest.raises(HistoriesDiverged) as call_error:
+        assert_crash_at_every_commit_converges(ref.NOTIFYING_DELIVERY, _notifying(ref.complete_notifying, "notify"))
+    call_message = str(call_error.value)
+    assert "'worker died after external call 1': ('complete', 2)" in call_message
+    assert "Boundary provenance:" in call_message
+    assert "worker died after external call 1: Recipient.notify" in call_message
+
+    # Commit deaths surface host-supplied provenance while keeping Findings keys identical.
+    @contextmanager
+    def killer_with_provenance(kill_after: int | None) -> Iterator[Any]:
+        with ref.ledger_killer(kill_after) as worker:
+            original_committed = worker.committed
+
+            def tracked(provenance: str | None = None) -> None:
+                original_committed(provenance or f"LEDGER.commit #{worker.commits + 1} at app.services:42 in fail")
+
+            worker.committed = tracked  # type: ignore[method-assign]
+            yield worker
+
+    split_history = _retry(ref.fail_with_split_handoff)
+    with hosted(ledger_host.model_copy(update={"worker_killer": killer_with_provenance})):
+        runs = assert_pinned_outcomes(
+            ref.RETRY_DELIVERY,
+            split_history,
+            delivered=(ref.RETRYABLE_FAILED, (ref.RUNNING,)),
+            outcomes={"worker died after commit 1": (ref.RETRYABLE_FAILED, ())},
+        )
+        crashed = next(run for run in runs if run.label == "worker died after commit 1")
+        assert crashed.provenance == "LEDGER.commit #1 at app.services:42 in fail"
+        with pytest.raises(HistoriesDiverged) as commit_error:
+            assert_histories_converge("provenance", runs)
+        commit_message = str(commit_error.value)
+        assert "'worker died after commit 1': ('retryable_failed', ())" in commit_message
+        assert "Boundary provenance:" in commit_message
+        assert "worker died after commit 1: LEDGER.commit #1 at app.services:42 in fail" in commit_message
+
+    # Without host provenance, HistoriesDiverged omits the provenance section cleanly.
+    with pytest.raises(HistoriesDiverged) as plain_error:
+        assert_crash_at_every_commit_converges(ref.RETRY_DELIVERY, split_history)
+    assert "Boundary provenance:" not in str(plain_error.value)

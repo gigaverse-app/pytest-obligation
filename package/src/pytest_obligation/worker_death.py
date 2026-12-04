@@ -1,6 +1,78 @@
-from collections.abc import Callable, Iterator
+import sys
+from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from pathlib import Path
+from types import FrameType
 from typing import TypeVar
+
+_HARNESS_FRAME_PREFIXES = (
+    "pytest_obligation.worker_death",
+    "pytest_obligation.crash_histories",
+    "pytest_obligation.integrations.django.commits",
+    "pytest_obligation.integrations.django.writes",
+)
+
+_NON_USER_FRAME_PREFIXES = (
+    "django",
+    "psycopg",
+    "psycopg2",
+    "pytest_obligation",
+    "_pytest",
+    "pytest",
+    "pluggy",
+    "contextlib",
+    "importlib",
+    "threading",
+    "concurrent",
+    "asyncio",
+    "unittest",
+    "runpy",
+)
+
+
+def _matches_prefix(module: str, prefixes: Collection[str]) -> bool:
+    return any(module == prefix or module.startswith(f"{prefix}.") for prefix in prefixes)
+
+
+def _format_frame(frame: FrameType, module: str) -> str:
+    location = module if module and module != "__main__" else Path(frame.f_code.co_filename).name
+    return f"{location}:{frame.f_lineno} in {frame.f_code.co_name}"
+
+
+def capture_call_site(
+    production_packages: Collection[str] = (),
+    *,
+    skip_prefixes: Collection[str] = (),
+) -> str | None:
+    """Return ``module:line in func`` for the innermost production frame, or ``None``.
+
+    Uses ``sys._getframe`` rather than ``inspect.stack`` so call-site capture
+    avoids disk reads and stays cheap enough to run on every observed commit.
+    """
+    getframe = getattr(sys, "_getframe", None)
+    if getframe is None:
+        return None
+    frame: FrameType | None = getframe(1)
+    fallback: str | None = None
+    while frame is not None:
+        module = str(frame.f_globals.get("__name__", ""))
+        if (
+            production_packages
+            and module
+            and not _matches_prefix(module, _HARNESS_FRAME_PREFIXES)
+            and not _matches_prefix(module, skip_prefixes)
+            and _matches_prefix(module, production_packages)
+        ):
+            return _format_frame(frame, module)
+        if (
+            fallback is None
+            and module
+            and not _matches_prefix(module, _NON_USER_FRAME_PREFIXES)
+            and not _matches_prefix(module, skip_prefixes)
+        ):
+            fallback = _format_frame(frame, module)
+        frame = frame.f_back
+    return fallback
 
 
 class WorkerDied(BaseException):
@@ -43,11 +115,15 @@ class CommitWorker:
         self._kill_after = kill_after
         self.commits = 0
         self.dead = False
+        self.commit_provenance: dict[int, str] = {}
 
-    def committed(self) -> None:
+    def committed(self, provenance: str | None = None) -> None:
         self.commits += 1
+        if provenance:
+            self.commit_provenance[self.commits] = provenance
         if self.commits == self._kill_after:
-            self.kill_now(f"worker died right after commit {self.commits}")
+            suffix = f" ({provenance})" if provenance else ""
+            self.kill_now(f"worker died right after commit {self.commits}{suffix}")
 
     def kill_now(self, reason: str) -> None:
         self.dead = True
