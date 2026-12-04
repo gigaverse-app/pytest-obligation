@@ -446,7 +446,7 @@ jobs:
           --due-work-profile-report=obligation-profiles.json
       - name: Explain the evidence
         if: always()
-        uses: gigaverse-app/pytest-obligation/report@main
+        uses: gigaverse-app/pytest-obligation/report@v1
         with:
           report-path: obligation-profiles.json
           sticky-key: application-contracts
@@ -455,9 +455,7 @@ jobs:
 
 Use your existing test command, services and test path. The reporter installs its
 own isolated Python runtime from the action revision; it does not import your
-application or alter its environment. Pin the action to a reviewed commit for
-production. The action is available on `main`. A release pin must contain `report/action.yml`;
-older releases without that path cannot provide this action.
+application or alter its environment. Use `@v1` to follow compatible reporter releases.
 
 Use a stable, distinct `sticky-key` for each independently reported test lane, and give
 each lane a `title` (for example `Celery main` and `This fork`): it is shown at the top of
@@ -466,7 +464,7 @@ For a sharded lane, upload each session's JSON with a unique filename, download
 only this run's artifacts into a clean directory, then publish once:
 
 ```yaml
-- uses: gigaverse-app/pytest-obligation/report@main
+- uses: gigaverse-app/pytest-obligation/report@v1
   if: always()
   with:
     report-path: obligation-evidence/obligation-group-*.json
@@ -505,9 +503,8 @@ its commenting token.** Tests run with a read-only token. A separate publisher r
 their evidence in an offline container with no credentials, then updates the matching
 PR. It never checks out or runs the contributor's code.
 
-You choose the publisher version by pinning a reviewed commit. Its GitHub action,
-container image and Python dependencies are pinned too. An update requires changing
-that pin in your workflow, where you can review it like any other dependency update.
+The workflow selects the publisher with `@v1`. Each publisher release pins its
+container image and Python dependencies.
 
 ### Set it up
 
@@ -536,7 +533,7 @@ jobs:
         run: uv run --no-sync pytest tests/contracts --due-work-profile-report=obligation-profiles.json
       - name: Explain the evidence
         if: always()
-        uses: gigaverse-app/pytest-obligation/report@03273d99b1dec050aeeab8175ade23e8927d7c1a
+        uses: gigaverse-app/pytest-obligation/report@v1
         with:
           report-path: obligation-profiles.json
           sticky-key: application-contracts
@@ -566,15 +563,10 @@ jobs:
       group: application-contracts-sticky-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
       cancel-in-progress: false
     steps:
-      - uses: gigaverse-app/pytest-obligation/publish@03273d99b1dec050aeeab8175ade23e8927d7c1a
+      - uses: gigaverse-app/pytest-obligation/publish@v1
         with:
           sticky-key: application-contracts
 ```
-
-The commit above includes the publisher and its tested dependencies. Review it before
-adopting it. To update later, review a newer release and replace the full commit SHA.
-Floating `@v1` tags remain available for projects that choose automatic action updates.
-A version predating `publish/action.yml` cannot publish fork reports.
 
 ### Why a fork cannot use the publisher's token
 
@@ -583,7 +575,7 @@ The two jobs have different responsibilities:
 ```text
 Contributor's PR -> tests, read-only token -> evidence archive
                                                    |
-Your default branch -> pinned publisher ------------+
+Your default branch -> v1 publisher ----------------+
                           |
                           +-> offline container: read data, render text
                           |      no token, no network, no checkout
@@ -593,7 +585,7 @@ Your default branch -> pinned publisher ------------+
 ```
 
 1. **The contributor cannot change the running publisher.** GitHub reads its workflow
-   from your default branch. The commit pin selects the publisher's code; the archive
+   from your default branch. The action reference selects the publisher's code; the archive
    cannot replace it or any of its dependencies.
 2. **Evidence is opened without credentials.** The container reads JSON and JUnit as
    data. It ignores uploaded Markdown and Python files. It has no network access,
@@ -636,7 +628,7 @@ code is honest. Review the code and test changes as usual.
 ### Does using it give the pytest-obligation maintainer access to my repository?
 
 There is no hosted service or maintainer token. The publisher runs on **your runner
-with your repository's short-lived token**, using the code you pinned. Nothing sends
+with your repository's short-lived token**, using the publisher release your workflow selects. Nothing sends
 that token to the pytest-obligation project. Someone using the action in another
 repository receives no access to yours, or to the action maintainer's repository.
 
@@ -684,11 +676,9 @@ account that opened the PR. Run the command from a reviewed pytest-obligation ch
 kept separate from the adopter's checkout. Do not run a copy supplied by the adopter.
 There is no npm installation or adopter package installation in this step.
 
-The tested preview implementation is commit
-[`ebf3d216e14e5220fa32f8e555d578853127f10c`](https://github.com/gigaverse-app/pytest-obligation/tree/ebf3d216e14e5220fa32f8e555d578853127f10c).
-For a new installation, clone pytest-obligation into a separate directory, review
-that commit, and check it out with `git checkout --detach ebf3d216e14e5220fa32f8e555d578853127f10c`.
-To update later, review and select a newer commit; the command does not update itself.
+For a new installation, clone the latest 1.x release with
+`git clone --branch v1 --depth 1 https://github.com/gigaverse-app/pytest-obligation.git`
+and review the checkout before running the preview.
 
 ```bash
 # In your reviewed pytest-obligation checkout, outside the adopter's repository:
@@ -970,8 +960,7 @@ those directories as `evidence-paths`:
     test-outcome: ${{ needs.unit.result }}
 ```
 
-Use the reporter version containing this feature and pin the report/publish
-actions to the same reviewed revision during adoption. Both lanes must check
+Use `@v1` for both the report and publish actions. Both lanes must check
 out the same immutable commit. Do not download the latest successful artifact
 from a different run: a revision check is compatibility validation, not proof
 that the latest attempt passed. Fork publication continues to treat every
