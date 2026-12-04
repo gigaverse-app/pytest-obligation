@@ -372,7 +372,9 @@ def interleave_at_sql_boundary(
     second_blocked = False
     worker: _BoundedWorker[SecondT] | None = None
 
-    def trigger_second() -> None:
+    boundary_error: Exception | None = None
+
+    def run_second() -> None:
         nonlocal second_blocked, worker
         deadline = time.monotonic() + timeout
         worker = _BoundedWorker(second, using=using, timeout=timeout, name="sql-interleave-second")
@@ -391,6 +393,15 @@ def interleave_at_sql_boundary(
                 )
         if worker.errors:
             raise worker.errors[0]
+
+    def trigger_second() -> None:
+        nonlocal boundary_error
+        try:
+            run_second()
+        except Exception as error:
+            # Application SQL retries may catch this. The requested schedule still failed.
+            boundary_error = error
+            raise
 
     def wrapper(
         execute: Callable[..., Any],
@@ -417,6 +428,8 @@ def interleave_at_sql_boundary(
     finally:
         if worker is not None:
             worker.join(timeout)
+    if boundary_error is not None:
+        raise boundary_error
     if worker is not None and worker.errors:
         raise worker.errors[0]
     assert worker is not None, (

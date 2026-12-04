@@ -418,12 +418,18 @@ def test_sql_boundary_interleaver_supports_before_boundary_regex_and_positive_co
         )
 
 
-def test_interleaver_refuses_to_resume_without_a_confirmed_database_wait(mvcc_tables: None) -> None:
+@pytest.mark.parametrize("swallow_timeout", [False, True])
+def test_interleaver_refuses_to_resume_without_a_confirmed_database_wait(
+    mvcc_tables: None, swallow_timeout: bool
+) -> None:
     first_finished = threading.Event()
 
     def first() -> None:
         try:
             _read_parent()
+        except TimeoutError:
+            if not swallow_timeout:
+                raise
         finally:
             first_finished.set()
 

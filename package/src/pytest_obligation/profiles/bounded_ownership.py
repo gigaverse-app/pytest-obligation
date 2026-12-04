@@ -687,7 +687,7 @@ def assert_claim_is_exclusive_across_connections(ownership: FencedOwnership, *, 
                 label=f"{ownership.name}: claim_interleaver",
                 operations=("first claim()", "second claim()"),
             )
-        except AssertionError:
+        except (AssertionError, TimeoutError):
             raise
         except Exception as error:
             raise AssertionError(

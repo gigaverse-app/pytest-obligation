@@ -301,11 +301,11 @@ def test_cross_connection_proofs_run_transactionally(marking_host: Host) -> None
     for name in (
         "A-assert_in_flight_work_is_not_duplicated",
         "B-assert_claim_is_exclusive_across_connections",
-        "E-assert_concurrent_supersede_does_not_write",
+        "E-assert_superseded_snapshot_does_not_write",
     ):
         assert _database_mark(params[name]).kwargs == {"transaction": True}, name
     assert _database_mark(params["B-assert_claim_is_exclusive"]).kwargs == {"transaction": False}
-    assert _database_mark(params["E-assert_superseded_snapshot_does_not_write"]).kwargs == {"transaction": False}
+    assert _database_mark(params["E-assert_current_snapshot_writes"]).kwargs == {"transaction": False}
 
 
 def test_autocommit_contract_marks_runtime_and_composition_proofs_transactionally(marking_host: Host) -> None:
@@ -1191,9 +1191,9 @@ def test_suite_cases_are_exactly_what_pytest_collects_from_the_generated_suite()
     assert collected == [param.id for param in suite_cases(REFERENCE_CONTRACT)], output
 
 
-def test_the_conforming_reference_suite_reports_the_unconfigured_race() -> None:
+def test_the_conforming_reference_suite_passes_every_generated_case() -> None:
     outcomes, output, code = _run_reference_cases("conforming")
-    assert outcomes == {"passed": _generated_case_count() - 4, "xfailed": 3, "skipped": 1}, output
+    assert outcomes == {"passed": _generated_case_count() - 3, "xfailed": 3}, output
     assert code == pytest.ExitCode.OK, output
 
 
@@ -1603,8 +1603,28 @@ def test_generated_handoff_proof_rejects_missing_outcome_even_with_a_known_gap(l
         case.values[0].run()
 
 
-def test_unconfigured_concurrent_snapshot_case_reports_no_execution() -> None:
-    contract = _contract(profiles=dispositions(F=Claim(), E=Claim()), snapshot=snapshot_binding)
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_generated_stale_snapshot_case_runs_only_configured_histories(concurrent: bool) -> None:
+    arrangements = []
+    calls = []
+
+    def schedule(first, second):
+        calls.append("race")
+        after_supersede = second()
+        return first(), after_supersede
+
+    def factory():
+        # ARRANGE — build a fresh in-memory worker for each scheduled history.
+        # REAL PRODUCTION — the reference snapshot binding supplies both operations.
+        # EXTERNAL SEAM — the test scheduler records each requested race.
+        # OBSERVE — count factory entries and scheduler calls through the generated case.
+        binding = snapshot_binding()
+        arrangements.append(binding)
+        return binding.model_copy(update={"interleave_supersede": schedule}) if concurrent else binding
+
+    contract = _contract(profiles=dispositions(F=Claim(), E=Claim()), snapshot=factory)
     params = _params_by_id(contract_cases(contract))
-    with pytest.raises(pytest.skip.Exception, match="interleave_supersede"):
-        params["E-assert_concurrent_supersede_does_not_write"].values[0].run()
+    assert "E-assert_concurrent_supersede_does_not_write" not in params
+    params["E-assert_superseded_snapshot_does_not_write"].values[0].run()
+    assert len(arrangements) == (2 if concurrent else 1)
+    assert calls == (["race"] if concurrent else [])
