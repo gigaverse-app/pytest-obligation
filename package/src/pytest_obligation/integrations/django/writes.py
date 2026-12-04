@@ -33,9 +33,20 @@ _TRANSACTIONAL_STATEMENTS = frozenset({"SELECT", "WITH", "VALUES", "INSERT", "UP
 #: Statements that may commit themselves, so cannot be wrapped: an anonymous ``DO``
 #: block may ``COMMIT``, and its status is ``DO`` whatever it wrote. It runs as
 #: written and counts as a commit, conservatively: one crash point too many, never
-#: one missed. A known gap: ``CALL`` can commit itself too and is not counted, since
-#: counting every procedure call would add a crash point for every read-only one.
+#: one missed. ``CALL`` is handled separately: procedures without transaction
+#: control run in a single-statement transaction so xid assignment decides cleanly,
+#: while procedures that may commit themselves run unwrapped and compare snapshots.
 _SELF_COMMITTING_STATEMENTS = frozenset({"DO"})
+_WRAPPABLE_PROCEDURE_LANGUAGES = frozenset({"sql", "plpgsql"})
+_PROCEDURE_CONTROL_TOKENS = re.compile(
+    r"\b(?:COMMIT|ROLLBACK|ABORT|CALL|EXECUTE|DO|VACUUM|CONCURRENTLY)\b",
+    re.IGNORECASE,
+)
+_SQL_IDENT = r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)'
+_CALL_TARGET = re.compile(
+    rf"^CALL\s+(?:(?P<schema>{_SQL_IDENT})\s*\.\s*)?(?P<name>{_SQL_IDENT})\b",
+    re.IGNORECASE,
+)
 
 
 class RowWrite(HarnessModel):
@@ -150,7 +161,10 @@ def execute_reporting_autocommit_write(
     keyword = leading_keyword(sql)
     if keyword in _SELF_COMMITTING_STATEMENTS:
         return execute(sql, params, many, context), True
-    if keyword not in _TRANSACTIONAL_STATEMENTS:
+    if keyword == "CALL":
+        if not _call_can_run_in_transaction(database, sql, many=many):
+            return _execute_unwrapped_call(database, execute, sql, params, many, context)
+    elif keyword not in _TRANSACTIONAL_STATEMENTS:
         result = execute(sql, params, many, context)
         return result, row_write(sql, context["cursor"]) is not None
     if not many and sql.strip().upper() == "SELECT 1":
@@ -188,7 +202,89 @@ def execute_reporting_autocommit_write(
     return result, bool(wrote)
 
 
-def _run(database: Any, sql: str, *, fetch: bool = False) -> Any:
+def _unquote_identifier(token: str) -> str:
+    if token.startswith('"') and token.endswith('"'):
+        return token[1:-1].replace('""', '"')
+    return token.lower()
+
+
+def _call_target(sql: str) -> tuple[str | None, str] | None:
+    match = _CALL_TARGET.match(statement_text(sql))
+    if match is None:
+        return None
+    schema = match.group("schema")
+    return (_unquote_identifier(schema) if schema is not None else None), _unquote_identifier(match.group("name"))
+
+
+def _call_can_run_in_transaction(database: Any, sql: str, *, many: bool) -> bool:
+    """Return True when every matching procedure definition is safe to wrap in BEGIN/COMMIT."""
+    if many or ";" in sql.rstrip().rstrip(";"):
+        return False
+    target = _call_target(sql)
+    if target is None:
+        return False
+    schema, name = target
+    if schema is None:
+        rows = _run(
+            database,
+            "SELECT l.lanname, pg_catalog.pg_get_functiondef(p.oid) "
+            "FROM pg_catalog.pg_proc p "
+            "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
+            "WHERE p.prokind = 'p' AND p.proname = %s AND pg_catalog.pg_function_is_visible(p.oid)",
+            params=(name,),
+            fetch_all=True,
+        )
+    else:
+        rows = _run(
+            database,
+            "SELECT l.lanname, pg_catalog.pg_get_functiondef(p.oid) "
+            "FROM pg_catalog.pg_proc p "
+            "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE p.prokind = 'p' AND p.proname = %s "
+            "AND (n.nspname = %s OR (%s = 'pg_temp' AND n.oid = pg_catalog.pg_my_temp_schema()))",
+            params=(name, schema, schema),
+            fetch_all=True,
+        )
+    if not rows:
+        return False
+    return all(
+        language in _WRAPPABLE_PROCEDURE_LANGUAGES and not _PROCEDURE_CONTROL_TOKENS.search(definition)
+        for language, definition in rows
+    )
+
+
+def _execute_unwrapped_call(
+    database: Any,
+    execute: Callable[..., Any],
+    sql: str,
+    params: Any,
+    many: bool,
+    context: dict[str, Any],
+) -> tuple[Any, bool]:
+    """Run a CALL outside any outer transaction block and observe writes via snapshot xmax."""
+    (before_xmax,) = _run(
+        database,
+        "SELECT pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())",
+        fetch=True,
+    )
+    result = execute(sql, params, many, context)
+    (after_xmax,) = _run(
+        database,
+        "SELECT pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())",
+        fetch=True,
+    )
+    return result, after_xmax != before_xmax
+
+
+def _run(
+    database: Any,
+    sql: str,
+    *,
+    params: tuple[Any, ...] | None = None,
+    fetch: bool = False,
+    fetch_all: bool = False,
+) -> Any:
     """
     One statement on the raw driver connection, through a DB-API cursor.
 
@@ -196,7 +292,9 @@ def _run(database: Any, sql: str, *, fetch: bool = False) -> Any:
     ``connection.execute()`` shortcut, and Django runs on psycopg2 too.
     """
     with database.cursor() as cursor:
-        cursor.execute(sql)
+        cursor.execute(sql, params) if params is not None else cursor.execute(sql)
+        if fetch_all:
+            return cursor.fetchall()
         return cursor.fetchone() if fetch else None
 
 
