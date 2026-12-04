@@ -52,7 +52,7 @@ jobs:
           uv run --no-project --python 3.14
           --with "$(python scripts/ci/selector_requirement.py)"
           --with pytest --with pytest-xdist
-          pytest ci_tests -o pythonpath=ci_tests -n auto --dist worksteal -v
+          pytest ci_tests -o "pythonpath=. ci_tests" -n auto --dist worksteal -v
       # Each lane-gated job's condition, the gate's lane-jobs and the lanes the workflow defines must agree.
       - name: Check aggregate gate against the execution lanes
         run: >-
@@ -629,17 +629,17 @@ jobs:
         with:
           path: ${{ env.SALEOR_DATABASE_DUMP }}
           key: saleor-test-db-pg16-client16-${{ hashFiles('demos/fetch_upstream.py', 'demos/saleor_checkout/prepare_db.py', 'demos/cached_database.py') }}
-      # Six xdist workers keep the 4-vCPU runner and PostgreSQL container saturated across
-      # 200+ transactional DB-bound tests; migrating once and cloning takes only seconds.
+      # One xdist worker per runner CPU. Four workers each migrating their own database took
+      # 193 s apiece; migrating once and cloning a copy per worker costs one migration.
       - name: Saleor's test databases, migrated once
         env:
           SALEOR_SKIP_SYNC: "1"
-        run: demos/saleor_checkout/run.sh --prepare-db 6
+        run: demos/saleor_checkout/run.sh --prepare-db 4
       # Dynamic worksteal prevents multiple ~30 s crash-history tests from stacking on one worker.
       - name: Saleor checkout
         env:
           SALEOR_SKIP_SYNC: "1"
-        run: demos/saleor_checkout/run.sh -rxX --due-work-explore=smoke --due-work-verify -n 6 --dist worksteal --reuse-db --durations=15 --due-work-check-fixtures --due-work-require-assessed --due-work-profile-report=profiles-saleor.json --junitxml=adopters-saleor.xml
+        run: demos/saleor_checkout/run.sh -rxX --due-work-explore=smoke --due-work-verify -n 4 --dist worksteal --reuse-db --durations=15 --due-work-check-fixtures --due-work-require-assessed --due-work-profile-report=profiles-saleor.json --junitxml=adopters-saleor.xml
 
       - name: Require the promised adopters and executed capabilities
         run: |
