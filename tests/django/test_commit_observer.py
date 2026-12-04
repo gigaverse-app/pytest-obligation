@@ -338,8 +338,22 @@ def test_a_self_committing_called_procedure_counts_as_a_commit() -> None:
         assert worker.commits == 1
 
 
-def test_a_self_committing_read_only_called_procedure_does_not_count_as_a_commit() -> None:
+def test_a_self_committing_read_only_called_procedure_does_not_count_as_a_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pytest_obligation.integrations.django import writes
+
     pk = _running()
+    xmax_reads: list[int] = []
+    original_run = writes._run
+
+    def record_xmax(database: Any, sql: str, **kwargs: Any) -> Any:
+        result = original_run(database, sql, **kwargs)
+        if "pg_snapshot_xmax" in sql and result is not None:
+            xmax_reads.append(int(result[0]))
+        return result
+
+    monkeypatch.setattr(writes, "_run", record_xmax)
     with _procedure(
         "due_work_harness_noop_commit()",
         "LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; COMMIT; PERFORM 2; END $$",
@@ -347,7 +361,17 @@ def test_a_self_committing_read_only_called_procedure_does_not_count_as_a_commit
         with django_worker_killer(None) as worker, connection.cursor() as cursor:
             cursor.execute("CALL due_work_harness_noop_commit()")
         assert _status(pk) == Status.RUNNING
-        assert worker.commits == 0
+        # pg_snapshot_xmax is cluster-wide, so a concurrent xdist worker may advance it;
+        # the unwrapped observer must count iff xmax changed.
+        assert len(xmax_reads) == 2
+        assert worker.commits == int(xmax_reads[1] != xmax_reads[0])
+
+    # Deterministically verify the unchanged-xmax branch without cluster-wide xdist interference.
+    monkeypatch.setattr(writes, "_run", lambda _db, _sql, **_kwargs: (42,))
+    _, committed = writes._execute_unwrapped_call(
+        object(), lambda *_args: "ok", "CALL due_work_harness_noop_commit()", None, False, {}
+    )
+    assert committed is False
 
 
 def test_a_called_procedure_inside_the_callers_transaction_is_not_a_separate_commit() -> None:
