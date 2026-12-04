@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.0](https://github.com/gigaverse-app/pytest-obligation/compare/v0.29.0...v1.0.0) (2026-12-04)
+
+
+### Chores
+
+* **release:** promote pytest-obligation to the stable 1.x series ([#255](https://github.com/gigaverse-app/pytest-obligation/issues/255)) ([b3bb29a](https://github.com/gigaverse-app/pytest-obligation/commit/b3bb29a558cbb1ba3bbfde79c5aa65be9855fd41))
+
 ## [0.29.0](https://github.com/gigaverse-app/pytest-obligation/compare/v0.28.0...v0.29.0) (2026-12-04)
 
 
