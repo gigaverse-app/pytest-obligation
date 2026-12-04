@@ -267,10 +267,12 @@ def worker_history(
         if settled is not None:
             time.sleep(quiet)
 
-    clean_baseline_handles: list[HandleT] = []
+    no_handle = object()
+    clean_baseline_handle: HandleT | object = no_handle
 
     def run(fault: str | None) -> tuple[HandleT, int] | tuple[HandleT, int, ObservationT]:
-        clean_baseline_handles.clear()
+        nonlocal clean_baseline_handle
+        clean_baseline_handle = no_handle
         sampled: tuple[HandleT, int, ObservationT] | None = None
         run_env = env() if callable(env) else env
         with tempfile.TemporaryDirectory() as scratch:
@@ -311,7 +313,7 @@ def worker_history(
                 and process.returncode == 0
                 and _broker_queues_empty(app, arguments, broker_url=effective_broker_url)
             ):
-                clean_baseline_handles.append(handle)
+                clean_baseline_handle = handle
         if sampled is not None:
             return sampled
         if fault is not None and happened:
@@ -319,13 +321,14 @@ def worker_history(
         return handle, 0
 
     def recover(handle: HandleT) -> None:
+        nonlocal clean_baseline_handle
         # When an unfaulted baseline run settled cleanly, exited 0, left every consumed queue
         # empty after shutdown restored any unacked messages, and declares no extra recovery
         # step, starting a second empty worker would only wait out an idle window.
-        if recovery is None and clean_baseline_handles and clean_baseline_handles[-1] == handle:
-            clean_baseline_handles.clear()
+        if recovery is None and clean_baseline_handle is not no_handle and clean_baseline_handle == handle:
+            clean_baseline_handle = no_handle
             return
-        clean_baseline_handles.clear()
+        clean_baseline_handle = no_handle
         # REAL PRODUCTION: the worker starting again, then running until the work is settled.
         with tempfile.TemporaryDirectory() as scratch:
             ready = Path(scratch) / "ready"
@@ -393,12 +396,9 @@ def _queues_empty(channel: Any, queues: Sequence[str]) -> bool:
 
 def _broker_queues_empty(app: str, worker_args: Sequence[str], *, broker_url: str | None = None) -> bool:
     """Return True when every queue the worker consumes is empty after its process exited."""
-    from kombu import Connection
-
     application = _load_application(app)
     queues = _queues(application, worker_args)
-    connection_cm = Connection(broker_url) if broker_url is not None else application.connection_for_read()
-    with connection_cm as connection:
+    with application.connection_for_read(url=broker_url) as connection:
         return _queues_empty(connection.default_channel, queues)
 
 
