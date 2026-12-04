@@ -29,7 +29,6 @@ from collections.abc import Callable, Iterable, Sequence
 from datetime import timedelta
 from typing import Any
 
-from pytest_obligation._interleave import Interleaver
 from pytest_obligation.profiles.bounded_ownership import FencedOwnership
 from pytest_obligation.profiles.durable_retention import Retention
 
@@ -133,7 +132,6 @@ def ownership(
     queue: str,
     stalled_after: timedelta = timedelta(seconds=30),
     clock_skew: timedelta = timedelta(seconds=2),
-    claim_interleaver: Interleaver | None = None,
 ) -> FencedOwnership:
     """
     Profile B bound to procrastinate's own ownership: its workers, their heartbeats, and the documented reclaim.
@@ -259,7 +257,6 @@ def ownership(
         expire_lease=expire,
         reclaim_stalled=reclaim,
         observe=observe,
-        claim_interleaver=claim_interleaver,
     )
 
 

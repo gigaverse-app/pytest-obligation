@@ -1,8 +1,7 @@
 """PostgreSQL adopter proofs dogfooding crash-during-recovery, pg_locks lock order, and SQL interleaving."""
 
-from datetime import UTC, datetime, timedelta
 from functools import partial
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 
@@ -41,14 +40,6 @@ def dogfood_tables(transactional_db: None) -> None:
         cursor.execute("TRUNCATE adopter_dogfood_audit, adopter_dogfood_items RESTART IDENTITY CASCADE")
 
 
-def _item_status(item_id: int) -> str:
-    with connection.cursor() as cursor:
-        cursor.execute("SELECT status FROM adopter_dogfood_items WHERE id = %s", [item_id])
-        row = cursor.fetchone()
-        assert row is not None
-        return str(row[0])
-
-
 def test_crash_during_recovery_converges_when_reclaim_is_idempotent(dogfood_tables: None) -> None:
     delivered: set[int] = set()
     delivery = CallableDelivery(
@@ -57,12 +48,10 @@ def test_crash_during_recovery_converges_when_reclaim_is_idempotent(dogfood_tabl
     )
 
     def observe_item(tag: str) -> tuple[str, int]:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT id, status FROM adopter_dogfood_items WHERE name = %s", [tag])
-            row = cursor.fetchone()
-            if row is None:
-                return ("missing", 0)
-            return (str(row[1]), 1 if int(row[0]) in delivered else 0)
+        row = pg_outbox.fetch_item_by_name(tag)
+        if row is None:
+            return ("missing", 0)
+        return (row[1], 1 if row[0] in delivered else 0)
 
     history = HandoffHistory(
         name="durable outbox with crash-safe recovery",
@@ -84,10 +73,8 @@ def test_crash_during_recovery_detects_stranded_claim(dogfood_tables: None) -> N
     )
 
     def observe_item(tag: str) -> str:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT status FROM adopter_dogfood_items WHERE name = %s", [tag])
-            row = cursor.fetchone()
-            return "missing" if row is None else str(row[0])
+        row = pg_outbox.fetch_item_by_name(tag)
+        return "missing" if row is None else row[1]
 
     history = HandoffHistory(
         name="outbox whose recovery strands claimed rows",
@@ -103,21 +90,17 @@ def test_crash_during_recovery_detects_stranded_claim(dogfood_tables: None) -> N
 
 
 def test_pg_locks_admission_path_order(dogfood_tables: None, lock_order_pg_locks: LockOrderRecorder) -> None:
-    """First cross-worker lock-order test: items -> trigger-locked audit."""
+    """First cross-worker lock-order test: UPDATE items fires AFTER UPDATE trigger locking audit."""
     item_id = pg_outbox.insert_item("lock-path-1")
-    with transaction.atomic(), connection.cursor() as cursor:
-        cursor.execute("UPDATE adopter_dogfood_items SET status = 'claiming' WHERE id = %s", [item_id])
-        cursor.execute("INSERT INTO adopter_dogfood_audit (item_id, event) VALUES (%s, 'claimed')", [item_id])
-    assert lock_order_pg_locks.sequences, "expected pg_locks to capture items -> audit lock sequence"
+    pg_outbox.set_item_status(item_id, "claiming")
+    assert lock_order_pg_locks.sequences, "expected pg_locks to capture items -> trigger-locked audit sequence"
 
 
 def test_pg_locks_settlement_path_order(dogfood_tables: None, lock_order_pg_locks: LockOrderRecorder) -> None:
-    """Second cross-worker lock-order test: same items -> audit order verified across xdist workers."""
+    """Second cross-worker lock-order test: same items -> trigger-locked audit order across xdist workers."""
     item_id = pg_outbox.insert_item("lock-path-2", status="claiming")
-    with transaction.atomic(), connection.cursor() as cursor:
-        cursor.execute("UPDATE adopter_dogfood_items SET status = 'done' WHERE id = %s", [item_id])
-        cursor.execute("INSERT INTO adopter_dogfood_audit (item_id, event) VALUES (%s, 'settled')", [item_id])
-    assert lock_order_pg_locks.sequences, "expected pg_locks to capture items -> audit lock sequence"
+    pg_outbox.set_item_status(item_id, "done")
+    assert lock_order_pg_locks.sequences, "expected pg_locks to capture items -> trigger-locked audit sequence"
 
 
 def test_pg_locks_detects_trigger_lock_order_inversion(dogfood_tables: None) -> None:
@@ -136,77 +119,20 @@ def test_pg_locks_detects_trigger_lock_order_inversion(dogfood_tables: None) -> 
             cursor.execute("UPDATE adopter_dogfood_audit SET event = 'reviewed' WHERE item_id = %s", [item_id])
             cursor.execute("UPDATE adopter_dogfood_items SET name = 'updated' WHERE id = %s", [item_id])
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match=r"adopter_dogfood_items.*adopter_dogfood_audit"):
         assert_consistent_lock_order(recorder.sequences)
 
 
-def _build_claim_ownership(*, use_row_lock: bool) -> FencedOwnership:
-    def make_claimable() -> int:
-        return pg_outbox.insert_item(f"claim-{uuid4().hex[:8]}")
-
-    def claim() -> tuple[int, UUID] | None:
-        token = uuid4()
-        lease_until = datetime.now(UTC) + timedelta(minutes=5)
-        with transaction.atomic(), connection.cursor() as cursor:
-            if use_row_lock:
-                cursor.execute(
-                    "SELECT id FROM adopter_dogfood_items WHERE status = 'pending' "
-                    "ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1"
-                )
-            else:
-                # Broken check-then-act: reads without locking, then updates on a separate statement.
-                cursor.execute("SELECT id FROM adopter_dogfood_items WHERE status = 'pending' ORDER BY id LIMIT 1")
-            row = cursor.fetchone()
-            if row is None:
-                return None
-            item_id = int(row[0])
-            cursor.execute(
-                "UPDATE adopter_dogfood_items SET status = 'claiming', owner_token = %s, lease_until = %s WHERE id = %s",
-                [token, lease_until, item_id],
-            )
-            return item_id, token
-
-    def fenced_write(item_id: int, token: UUID) -> bool:
-        with transaction.atomic(), connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE adopter_dogfood_items SET status = 'done' WHERE id = %s AND owner_token = %s",
-                [item_id, token],
-            )
-            return cursor.rowcount == 1
-
-    def renew_lease(item_id: int, token: UUID) -> bool:
-        with transaction.atomic(), connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE adopter_dogfood_items SET lease_until = %s WHERE id = %s AND owner_token = %s",
-                [datetime.now(UTC) + timedelta(minutes=5), item_id, token],
-            )
-            return cursor.rowcount == 1
-
-    def expire_lease(item_id: int) -> None:
-        with transaction.atomic(), connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE adopter_dogfood_items SET lease_until = %s WHERE id = %s",
-                [datetime.now(UTC) - timedelta(minutes=5), item_id],
-            )
-
-    def reclaim_stalled(item_id: int) -> str | None:
-        with transaction.atomic(), connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE adopter_dogfood_items SET status = 'pending', owner_token = NULL "
-                "WHERE id = %s AND status = 'claiming' AND lease_until < %s",
-                [item_id, datetime.now(UTC)],
-            )
-            return "reclaimed" if cursor.rowcount == 1 else None
-
+def _claim_ownership(*, use_row_lock: bool) -> FencedOwnership:
     return FencedOwnership(
         name="adopter_dogfood_items claim",
-        make_claimable=make_claimable,
-        claim=claim,
-        fenced_write=fenced_write,
-        renew_lease=renew_lease,
-        expire_lease=expire_lease,
-        reclaim_stalled=reclaim_stalled,
-        observe=_item_status,
+        make_claimable=lambda: pg_outbox.insert_item(f"claim-{uuid4().hex[:8]}"),
+        claim=partial(pg_outbox.claim_item, use_row_lock=use_row_lock),
+        fenced_write=pg_outbox.complete_item,
+        renew_lease=pg_outbox.renew_item_lease,
+        expire_lease=pg_outbox.expire_item_lease,
+        reclaim_stalled=pg_outbox.reclaim_stalled_item,
+        observe=partial(pg_outbox.fetch_item_field, column="status"),
         claim_interleaver=django_sql_interleaver(
             match=lambda sql: "SELECT id FROM adopter_dogfood_items" in sql,
             when="after",
@@ -216,52 +142,19 @@ def _build_claim_ownership(*, use_row_lock: bool) -> FencedOwnership:
 
 def test_deterministic_sql_interleaver_for_profile_b_claim(dogfood_tables: None) -> None:
     """Profile B claim_interleaver passes for FOR UPDATE SKIP LOCKED and deterministically fails check-then-act."""
-    assert_claim_is_exclusive_across_connections(_build_claim_ownership(use_row_lock=True))
-    with pytest.raises(AssertionError):
-        assert_claim_is_exclusive_across_connections(_build_claim_ownership(use_row_lock=False))
+    assert_claim_is_exclusive_across_connections(_claim_ownership(use_row_lock=True))
+    with pytest.raises(AssertionError, match=r"2 of 2 concurrent claims won.*not atomic"):
+        assert_claim_is_exclusive_across_connections(_claim_ownership(use_row_lock=False))
 
 
-def _build_snapshot(*, fenced: bool) -> SupersededSnapshot:
+def _snapshot(*, fenced: bool) -> SupersededSnapshot:
     item_id = pg_outbox.insert_item("initial")
-
-    def supersede() -> None:
-        with transaction.atomic(), connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE adopter_dogfood_items SET name = 'editor-choice', version = version + 1 WHERE id = %s",
-                [item_id],
-            )
-
-    def run_with_snapshot(target_id: int) -> None:
-        with transaction.atomic(), connection.cursor() as cursor:
-            cursor.execute("SELECT name, version FROM adopter_dogfood_items WHERE id = %s", [target_id])
-            row = cursor.fetchone()
-            assert row is not None
-            seen_version = int(row[1])
-            if fenced:
-                cursor.execute(
-                    "UPDATE adopter_dogfood_items SET name = 'worker-stale', version = version + 1 "
-                    "WHERE id = %s AND version = %s",
-                    [target_id, seen_version],
-                )
-            else:
-                cursor.execute(
-                    "UPDATE adopter_dogfood_items SET name = 'worker-stale' WHERE id = %s",
-                    [target_id],
-                )
-
-    def observe() -> str:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT name FROM adopter_dogfood_items WHERE id = %s", [item_id])
-            row = cursor.fetchone()
-            assert row is not None
-            return str(row[0])
-
     return SupersededSnapshot(
         name="adopter_dogfood_items concurrent supersede",
         take_snapshot=lambda: item_id,
-        supersede=supersede,
-        run_with_snapshot=run_with_snapshot,
-        observe=observe,
+        supersede=partial(pg_outbox.supersede_item_name, item_id, "editor-choice"),
+        run_with_snapshot=partial(pg_outbox.write_item_from_snapshot, new_name="worker-stale", fenced=fenced),
+        observe=partial(pg_outbox.fetch_item_field, item_id, "name"),
         interleave_supersede=django_sql_interleaver(
             match=lambda sql: "SELECT name, version FROM adopter_dogfood_items" in sql,
             when="after",
@@ -271,6 +164,6 @@ def _build_snapshot(*, fenced: bool) -> SupersededSnapshot:
 
 def test_deterministic_sql_interleaver_for_profile_e_supersede(dogfood_tables: None) -> None:
     """Profile E interleave_supersede passes for version-fenced updates and deterministically fails unguarded writes."""
-    assert_concurrent_supersede_does_not_write(_build_snapshot(fenced=True))
-    with pytest.raises(AssertionError):
-        assert_concurrent_supersede_does_not_write(_build_snapshot(fenced=False))
+    assert_concurrent_supersede_does_not_write(_snapshot(fenced=True))
+    with pytest.raises(AssertionError, match=r"overwrote.*editor-choice.*worker-stale"):
+        assert_concurrent_supersede_does_not_write(_snapshot(fenced=False))
