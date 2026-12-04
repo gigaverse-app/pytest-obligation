@@ -9,7 +9,7 @@ like. Harness observers that must not miss a write classify it here.
 """
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 from django.db import connections
@@ -18,7 +18,7 @@ from django.db.backends.postgresql.psycopg_any import is_psycopg3
 if is_psycopg3:
     from psycopg import Pipeline
 
-from pytest_obligation.models import HarnessModel
+from pytest_obligation.models import HarnessModel, ObligationContractDesignError
 
 #: Commands whose status reports rows written. ``COPY`` counts: ``COPY FROM``
 #: inserts rows, and ``COPY TO`` never reaches an execute wrapper as a write.
@@ -111,6 +111,17 @@ def require_postgresql(alias: str, reading: str, because: str) -> None:
         f"{reading} needs PostgreSQL ({because}), and database {alias!r} is {vendor!r}. "
         f"Run this proof against PostgreSQL, or configure the host for this database"
     )
+
+
+def validate_database_aliases(aliases: Collection[str], *, context: str) -> tuple[str, ...]:
+    """Deduplicate and verify that every named database alias is configured in Django."""
+    resolved = tuple(dict.fromkeys(aliases))
+    if not resolved:
+        raise ObligationContractDesignError(f"{context} needs at least one database alias")
+    unknown = sorted(set(resolved).difference(connections))
+    if unknown:
+        raise ObligationContractDesignError(f"unconfigured database aliases for {context}: {unknown}")
+    return resolved
 
 
 def execute_reporting_autocommit_write(
