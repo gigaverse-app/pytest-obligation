@@ -24,9 +24,9 @@ prevents.
 ## Install in your test environment
 
 ```bash
-uv add --dev pytest-obligation
+uv add --dev "pytest-obligation>=1,<2"
 # For Django transaction and database integration:
-uv add --dev 'pytest-obligation[django]'
+uv add --dev 'pytest-obligation[django]>=1,<2'
 ```
 
 The core needs Python 3.11+, pytest and Pydantic. Framework extras add their own

@@ -12,6 +12,7 @@ from wagtail.images.tasks import set_image_focal_point_task
 from willow import Image as WillowImage
 
 from pytest_obligation import ReplaySafeEffect
+from pytest_obligation.integrations.django.mvcc_probes import django_sql_interleaver
 from pytest_obligation.profiles.eventual_convergence import SupersededSnapshot
 
 
@@ -21,6 +22,7 @@ def focal_point_snapshot(arrange: Callable[[], Any]) -> Iterator[SupersededSnaps
     # REAL PRODUCTION: the image admin saves an editor's choice, then Wagtail executes the captured task.
     # EXTERNAL SEAM: Willow's face detector returns fixed face coordinates; file loading/crop logic stay real.
     # OBSERVE: the persisted focal point, whose pixels determine the customer's rendered crop.
+    image_table = get_image_model()._meta.db_table
     with (
         override_settings(WAGTAILIMAGES_FEATURE_DETECTION_ENABLED=True),
         mock.patch.object(WillowImage, "detect_faces", lambda _image: [(5, 5, 25, 25)], create=True),
@@ -54,6 +56,10 @@ def focal_point_snapshot(arrange: Callable[[], Any]) -> Iterator[SupersededSnaps
                 .objects.filter(pk=identity)
                 .values_list("focal_point_x", "focal_point_y", "focal_point_width", "focal_point_height")
                 .get()
+            ),
+            interleave_supersede=django_sql_interleaver(
+                match=lambda sql: sql.lstrip().upper().startswith("SELECT") and image_table in sql,
+                when="after",
             ),
         )
 

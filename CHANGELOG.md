@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.0.0](https://github.com/gigaverse-app/pytest-obligation/compare/v0.29.0...v1.0.0) (2026-12-04)
+
+
+### Chores
+
+* **release:** promote pytest-obligation to the stable 1.x series ([#255](https://github.com/gigaverse-app/pytest-obligation/issues/255)) ([b3bb29a](https://github.com/gigaverse-app/pytest-obligation/commit/b3bb29a558cbb1ba3bbfde79c5aa65be9855fd41))
+
+## [0.29.0](https://github.com/gigaverse-app/pytest-obligation/compare/v0.28.0...v0.29.0) (2026-12-04)
+
+
+### Features
+
+* **crash-histories:** support opt-in crash_recovery double-fault histories ([#250](https://github.com/gigaverse-app/pytest-obligation/issues/250)) ([afaaf0f](https://github.com/gigaverse-app/pytest-obligation/commit/afaaf0fbd5b9b29955445ac9e86d20fde77826d9))
+* **lock-order:** verify lock order across xdist workers and add PostgreSQL pg_locks mode ([#251](https://github.com/gigaverse-app/pytest-obligation/issues/251)) ([7ad4fc8](https://github.com/gigaverse-app/pytest-obligation/commit/7ad4fc804b35d9bc66eb5a0bde1bc1072b2d121d))
+* **profiles:** add deterministic two-connection SQL interleaving for Profiles B and E ([#252](https://github.com/gigaverse-app/pytest-obligation/issues/252)) ([cf15223](https://github.com/gigaverse-app/pytest-obligation/commit/cf152232ab20b4565bbc8ccf05347519f416c69f))
+
+
+### Bug fixes
+
+* **celery:** wait for the requested worker fault before sampling ([#253](https://github.com/gigaverse-app/pytest-obligation/issues/253)) ([68f713b](https://github.com/gigaverse-app/pytest-obligation/commit/68f713b04fed5eb02ff2b457e1aa5c9ab673590d))
+
 ## [0.28.0](https://github.com/gigaverse-app/pytest-obligation/compare/v0.27.0...v0.28.0) (2026-12-03)
 
 

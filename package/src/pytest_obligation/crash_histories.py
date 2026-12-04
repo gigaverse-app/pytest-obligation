@@ -114,7 +114,7 @@ import concurrent.futures
 import functools
 import threading
 import traceback
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from inspect import getattr_static, isasyncgen, isawaitable, iscoroutine, iscoroutinefunction, isgenerator
@@ -407,6 +407,10 @@ class HistoryRun(HarnessModel):
     recovery_calls: int = 0
     #: Positions in ``HandoffHistory.recovery_external_calls`` of the seams recovery actually called.
     recovery_exercised: tuple[int, ...] = ()
+    #: Optional human-readable provenance for the fault boundary (e.g. SQL + production
+    #: call site for a commit death, or seam name for an external call death). Kept out
+    #: of ``label`` so ``Findings`` keys stay stable.
+    provenance: str | None = None
 
 
 class _FaultFamily(NamedTuple):
@@ -506,6 +510,21 @@ class _Worker:
 
     def refuse_if_dead(self) -> None:
         refuse_dead_worker(self.dead, "the worker is dead; it calls nothing more")
+
+    def commit_provenance(self, commit: int) -> str | None:
+        if isinstance(self._database, _HasCommitProvenance):
+            return self._database.commit_provenance.get(commit)
+        return None
+
+    def call_provenance(self, call: int) -> str | None:
+        if 1 <= call <= len(self.seams):
+            return str(self.seams[call - 1])
+        return None
+
+
+@runtime_checkable
+class _HasCommitProvenance(Protocol):
+    commit_provenance: Mapping[int, str]
 
 
 #: Which family's occurrence to fail in a run: (the family, the 1-based occurrence).
@@ -765,6 +784,23 @@ class _RecoveryPass(NamedTuple):
     commits: int = 0
     calls: int = 0
     exercised: tuple[int, ...] = ()
+    provenance: str | None = None
+
+
+def _boundary_provenance(worker: _Worker, crash_after: int | None, crash_after_call: int | None) -> str | None:
+    if crash_after is not None:
+        return worker.commit_provenance(crash_after)
+    if crash_after_call is not None:
+        return worker.call_provenance(crash_after_call)
+    return None
+
+
+def _combine_provenance(transition: str | None, recovery: str | None) -> str | None:
+    if transition and recovery:
+        return f"transition: {transition}; recovery: {recovery}"
+    if recovery:
+        return f"recovery: {recovery}"
+    return transition
 
 
 def _observe_midpoint(
@@ -817,6 +853,7 @@ def _run_recovery_pass(
             commits=rec_worker.commits,
             calls=rec_worker.calls,
             exercised=_exercised_indices(history.recovery_external_calls, rec_worker.seams),
+            provenance=_boundary_provenance(rec_worker, crash_after, crash_after_call),
         )
 
 
@@ -847,6 +884,7 @@ def _run(
                 counts = {family.counted: worker.count(family) for family in _FAULT_FAMILIES}
                 transition_fault = worker.dead or bool(worker.injected_failures)
                 interrupted = transition_fault or scenario.lose
+                transition_provenance = _boundary_provenance(worker, scenario.crash_after, scenario.crash_after_call)
                 if recovery_crash is not None and scenario.expects_transition_fault:
                     # Invariant: a double-fault replay must reproduce the original transition fault
                     # before crashing recovery, otherwise it silently exercises a different history.
@@ -879,6 +917,7 @@ def _run(
             recovery_commits=recovery.commits,
             recovery_calls=recovery.calls,
             recovery_exercised=recovery.exercised,
+            provenance=_combine_provenance(transition_provenance, recovery.provenance),
             **counts,
         )
 
@@ -1169,14 +1208,18 @@ def assert_histories_converge(name: str, runs: list[HistoryRun]) -> None:
     assert interrupted, f"{name}: no interrupted history ran, so nothing was compared"
     uninterrupted = [run.label for run in interrupted if not run.interrupted]
     assert not uninterrupted, f"{name}: these histories were never interrupted: {uninterrupted}"
-    divergent = {run.label: run.after for run in interrupted if run.after != delivered.after}
-    if divergent:
+    divergent_runs = [run for run in interrupted if run.after != delivered.after]
+    if divergent_runs:
+        divergent = {run.label: run.after for run in divergent_runs}
+        provenance_lines = [f"  - {run.label}: {run.provenance}" for run in divergent_runs if run.provenance]
+        provenance_section = "\nBoundary provenance:\n" + "\n".join(provenance_lines) if provenance_lines else ""
         raise HistoriesDiverged(
             f"{name}: normal operation reaches {delivered.after!r}, but these histories reach something else: "
             f"{divergent!r}. Work was lost or repeated. A loss is work handed off only by a message, a commit hook "
             f"or code after a commit that a dead worker never runs: commit the handoff with the state that owes "
             f"it, or make that state selectable by recovery. A repeat is recovery redoing an external call whose "
             f"effect already exists: make the call idempotent, or record the attempt before it"
+            f"{provenance_section}"
         )
     assert any(run.after != run.midway for run in interrupted), (
         f"{name}: positive control failed: every history converged, but recovery changed the observation in "

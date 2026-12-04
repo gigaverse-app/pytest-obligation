@@ -9,6 +9,7 @@ longer rolls back proves nothing about the handoff being rolled back.
 
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -113,9 +114,9 @@ def test_literal_liveness_check_skips_transaction_probe(monkeypatch: pytest.Monk
     probed: list[str] = []
     original_run = writes._run
 
-    def spy_run(database: Any, sql: str, *, fetch: bool = False) -> Any:
+    def spy_run(database: Any, sql: str, **kwargs: Any) -> Any:
         probed.append(sql)
-        return original_run(database, sql, fetch=fetch)
+        return original_run(database, sql, **kwargs)
 
     monkeypatch.setattr(writes, "_run", spy_run)
     with django_worker_killer(None) as worker, connection.cursor() as cursor:
@@ -285,27 +286,94 @@ def test_a_do_block_inside_the_callers_transaction_is_not_a_commit() -> None:
     assert _status(pk) == Status.COMPLETE
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="known gap: CALL may commit inside its procedure, so it cannot be wrapped in a one-statement "
-    "transaction, and its status reports CALL whatever it wrote",
-)
+@contextmanager
+def _procedure(signature: str, definition: str) -> Iterator[None]:
+    with connection.cursor() as cursor:
+        cursor.execute(f"CREATE PROCEDURE {signature} {definition}")
+    try:
+        yield
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute(f"DROP PROCEDURE {signature}")
+
+
 def test_a_write_in_a_called_procedure_counts_as_a_commit() -> None:
     pk = _running()
     table = ref.LifecycleAttempt._meta.db_table
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "CREATE PROCEDURE due_work_harness_complete(attempt_id bigint) LANGUAGE sql AS "
-            f"$$ UPDATE {table} SET status = 'complete' WHERE id = attempt_id $$"
-        )
-    try:
+    with _procedure(
+        "due_work_harness_complete(attempt_id bigint)",
+        f"LANGUAGE sql AS $$ UPDATE {table} SET status = 'complete' WHERE id = attempt_id $$",
+    ):
         with django_worker_killer(None) as worker, connection.cursor() as cursor:
-            cursor.execute("CALL due_work_harness_complete(%s)", [pk])
+            cursor.execute("/* leading comment */ CALL public.due_work_harness_complete(%s)", [pk])
         assert _status(pk) == Status.COMPLETE
         assert worker.commits == 1
-    finally:
-        with connection.cursor() as cursor:
-            cursor.execute("DROP PROCEDURE due_work_harness_complete(bigint)")
+
+
+def test_a_read_only_called_procedure_does_not_count_as_a_commit() -> None:
+    pk = _running()
+    with _procedure(
+        "due_work_harness_double(IN value integer, OUT doubled integer)",
+        "LANGUAGE plpgsql AS $$ BEGIN doubled := value * 2; END $$",
+    ):
+        with django_worker_killer(None) as worker, connection.cursor() as cursor:
+            cursor.execute("CALL due_work_harness_double(%s, NULL)", [21])
+            row = cursor.fetchone()
+        assert row == (42,)
+        assert _status(pk) == Status.RUNNING
+        assert worker.commits == 0
+
+
+def test_a_self_committing_called_procedure_counts_as_a_commit() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with _procedure(
+        "due_work_harness_two_step(attempt_id bigint)",
+        f"LANGUAGE plpgsql AS $$ BEGIN UPDATE {table} SET status = 'retryable_failed' WHERE id = attempt_id; "
+        f"COMMIT; UPDATE {table} SET status = 'complete' WHERE id = attempt_id; END $$",
+    ):
+        with django_worker_killer(None) as worker, connection.cursor() as cursor:
+            cursor.execute("CALL due_work_harness_two_step(%s)", [pk])
+        assert _status(pk) == Status.COMPLETE
+        assert worker.commits == 1
+
+
+def test_a_self_committing_read_only_called_procedure_does_not_count_as_a_commit() -> None:
+    pk = _running()
+    with _procedure(
+        "due_work_harness_noop_commit()",
+        "LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; COMMIT; PERFORM 2; END $$",
+    ):
+        with django_worker_killer(None) as worker, connection.cursor() as cursor:
+            cursor.execute("CALL due_work_harness_noop_commit()")
+        assert _status(pk) == Status.RUNNING
+        assert worker.commits == 0
+
+
+def test_a_called_procedure_inside_the_callers_transaction_is_not_a_separate_commit() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with _procedure(
+        "due_work_harness_in_tx(attempt_id bigint)",
+        f"LANGUAGE sql AS $$ UPDATE {table} SET status = 'complete' WHERE id = attempt_id $$",
+    ):
+        with django_worker_killer(None) as worker:
+            with transaction.atomic(), connection.cursor() as cursor:
+                cursor.execute("CALL due_work_harness_in_tx(%s)", [pk])
+            assert worker.commits == 1
+        assert _status(pk) == Status.COMPLETE
+
+
+def test_killing_on_a_called_procedure_commits_its_write_then_kills_the_worker() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with _procedure(
+        "due_work_harness_kill_after(attempt_id bigint)",
+        f"LANGUAGE sql AS $$ UPDATE {table} SET status = 'complete' WHERE id = attempt_id $$",
+    ):
+        with pytest.raises(WorkerDied), django_worker_killer(1), connection.cursor() as cursor:
+            cursor.execute("CALL due_work_harness_kill_after(%s)", [pk])
+        assert _status(pk) == Status.COMPLETE
 
 
 def _executor_threads() -> set[threading.Thread]:
@@ -501,3 +569,77 @@ def test_unobserved_statement_detail_handles_non_postgresql_cursors() -> None:
         rowcount=1,
     )
     assert _unobserved_statement_detail(sqlite_in_tx, "INSERT INTO items VALUES (1)") is None
+
+
+def test_django_worker_killer_records_sql_and_call_site_provenance() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+    with django_worker_killer(None) as worker:
+        # Rolled-back transaction writes must not bleed into the next commit's provenance.
+        with transaction.atomic():
+            ref.LifecycleAttempt.objects.create(status=Status.RUNNING)
+            transaction.set_rollback(True)
+        # Autocommit UPDATE
+        ref.LifecycleAttempt.objects.filter(pk=pk).update(status=Status.COMPLETE)
+        # Explicit transaction COMMIT
+        with transaction.atomic():
+            ref.LifecycleAttempt.objects.filter(pk=pk).update(status=Status.RUNNING)
+            ref.LifecycleAttempt.objects.create(status=Status.COMPLETE)
+        # SQL function write in autocommit
+        with connection.cursor() as cursor:
+            cursor.execute(f"SELECT {ref.FAIL_ATTEMPT_FUNCTION}(%s)", [pk])
+    assert worker.commits == 3
+    assert f"UPDATE {table}" in worker.commit_provenance[1]
+    assert "test_django_worker_killer_records_sql_and_call_site_provenance" in worker.commit_provenance[1]
+    assert f"UPDATE {table}, INSERT {table}" in worker.commit_provenance[2]
+    assert f"SELECT {ref.FAIL_ATTEMPT_FUNCTION}(...)" in worker.commit_provenance[3]
+
+
+def test_rolled_back_savepoint_does_not_leak_into_commit_provenance() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+
+    def aborted_savepoint_write() -> None:
+        ref.LifecycleAttempt.objects.create(status=Status.RUNNING)
+
+    def surviving_outer_write() -> None:
+        ref.LifecycleAttempt.objects.filter(pk=pk).update(status=Status.COMPLETE)
+
+    with django_worker_killer(None) as worker:
+        with transaction.atomic():
+            with transaction.atomic():
+                aborted_savepoint_write()
+                transaction.set_rollback(True)
+            surviving_outer_write()
+    assert worker.commits == 1
+    provenance = worker.commit_provenance[1]
+    assert f"UPDATE {table}" in provenance
+    assert f"INSERT {table}" not in provenance
+    assert "in surviving_outer_write" in provenance
+    assert "aborted_savepoint_write" not in provenance
+
+
+def test_django_histories_diverged_reports_commit_provenance() -> None:
+    from pytest_obligation.crash_histories import HistoriesDiverged, assert_crash_at_every_commit_converges
+    from pytest_obligation.host import hosted
+    from pytest_obligation.integrations.django import django_host
+
+    table = ref.LifecycleAttempt._meta.db_table
+
+    def observe(pk: int) -> tuple[str, tuple[str, ...]]:
+        attempt = ref.LifecycleAttempt.objects.get(pk=pk)
+        return (attempt.status, tuple(attempt.successors.order_by("pk").values_list("status", flat=True)))
+
+    history = HandoffHistory(
+        name="split failure",
+        arrange=_running,
+        transition=ref.fail_attempt_with_split_handoff,
+        observe=observe,
+    )
+    with hosted(django_host(production_packages={ref.__name__})), pytest.raises(HistoriesDiverged) as error:
+        assert_crash_at_every_commit_converges(ref.RETRY_DELIVERY, history)
+    message = str(error.value)
+    assert "'worker died after commit 1': ('retryable_failed', ())" in message
+    assert "Boundary provenance:" in message
+    assert f"worker died after commit 1: UPDATE {table} at {ref.__name__}:" in message
+    assert "in classify_retryable_failure" in message

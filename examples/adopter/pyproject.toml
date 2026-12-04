@@ -15,7 +15,7 @@ dev = ["pytest-obligation"]
 package = false
 
 [tool.uv.sources]
-# A real project depends on the released package: `uv add --dev "pytest-obligation[django]"`.
+# A real project depends on the released package: `uv add --dev "pytest-obligation[django]>=1,<2"`.
 pytest-obligation = { path = "../../package", editable = true }
 
 [tool.due-work-harness]

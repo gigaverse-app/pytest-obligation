@@ -40,7 +40,8 @@ resources, inject failures and independently observe the result. To adopt this
 in your project, replace those bindings with your real commands and storage,
 then follow the steps below. Installing the plugin alone proves nothing about
 your application. The example uses the checked-out package; install the published
-package in your own project.
+package in your own project. If your project pins 0.x, update the requirement
+to `pytest-obligation>=1,<2` and refresh your lockfile.
 
 Existing users changing package names or profile declarations should use the
 [migration reference](package-migration.md).
@@ -72,7 +73,7 @@ remain explicit; new-feature contracts cannot waive gaps.
 ## 1. Install
 
 ```bash
-uv add --dev "pytest-obligation[django]"     # or [celery], [procrastinate], [dbos]; combine as needed
+uv add --dev "pytest-obligation[django]>=1,<2"     # or [celery], [procrastinate], [dbos]; combine as needed
 ```
 
 The core needs only pytest and pydantic. An extra adds that framework's integration.
@@ -238,7 +239,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: gigaverse-app/pytest-obligation/check@v0
+      - uses: gigaverse-app/pytest-obligation/check@v1
 
   due-work-suites:
     # The generated contract, safety and exemption suites, in your own environment.
@@ -250,7 +251,7 @@ jobs:
         ports: ["5432:5432"]
     steps:
       - uses: actions/checkout@v7
-      - uses: gigaverse-app/pytest-obligation/test@v0
+      - uses: gigaverse-app/pytest-obligation/test@v1
         with:
           sync-args: --all-extras
           pytest-args: --ds=myproject.settings

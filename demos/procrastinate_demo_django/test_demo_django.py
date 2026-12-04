@@ -57,6 +57,7 @@ from pytest_obligation import (
 from pytest_obligation.contract import Disposition
 from pytest_obligation.integrations import procrastinate as integration
 from pytest_obligation.integrations.django.admission import AdmissionInterrupted, interrupt_after_statement
+from pytest_obligation.integrations.django.lock_order import assert_consistent_lock_order, record_lock_order
 from pytest_obligation.integrations.procrastinate import (
     attempts_by_job,
     django_worker_once,
@@ -391,6 +392,21 @@ class TestTheDemoAsShipped:
     pass
 
 
+def _demo_lock_order_pg_locks() -> None:
+    """Verify PostgreSQL pg_locks relation lock order across atomic admission and indexing."""
+    # ARRANGE: create a fresh title so create_book and index_book both touch demo_book and procrastinate tables.
+    # REAL PRODUCTION: CreateBookView (with ATOMIC_REQUESTS) and tasks.index_book, including PL/pgSQL defer locks.
+    # EXTERNAL SEAM: instant_slow_work stubs only time.sleep(5).
+    # OBSERVE: pg_locks relation locks acquired per transaction across both paths.
+    title = f"lock-order-{uuid4().hex[:8]}"
+    with record_lock_order("create book + index_book", mode="pg_locks") as recorder:
+        create_book(title)
+        book = Book.objects.get(title=title)
+        tasks.index_book(book_id=book.pk)
+    assert recorder.sequences, "expected pg_locks to record relation locks inside create_book / index_book transactions"
+    assert_consistent_lock_order(recorder.sequences)
+
+
 DEMO_WITH_ITS_FIXES = ObligationContract(
     name="procrastinate demo_django: create book, with its fixes",
     # Legacy only for profile B's gap, which is procrastinate's own, not the demo's.
@@ -409,6 +425,11 @@ DEMO_WITH_ITS_FIXES = ObligationContract(
         ExtraProof(
             name="a dead worker's job is picked up again by procrastinate's recipe",
             run=THE_RECIPE_RECLAIMS,
+            transactional=True,
+        ),
+        ExtraProof(
+            name="create book and index_book acquire PostgreSQL locks in a consistent order",
+            run=_demo_lock_order_pg_locks,
             transactional=True,
         ),
     ),

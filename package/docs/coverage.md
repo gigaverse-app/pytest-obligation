@@ -56,8 +56,8 @@ jobs commit with product data are not reported. This is a place to investigate,
 not a verdict: the publication might not depend on the transaction's writes,
 and calls inside another function are outside this lexical scan.
 
-In GitHub Actions, `gigaverse-app/pytest-obligation/check@v0` runs the static
-check and `gigaverse-app/pytest-obligation/test@v0` runs generated suites.
+In GitHub Actions, `gigaverse-app/pytest-obligation/check@v1` runs the static
+check and `gigaverse-app/pytest-obligation/test@v1` runs generated suites.
 
 For transitive publication paths, heartbeat schedule contracts and opt-in direct
 proof-call policy, use the [source-policy guide](source-policies.md). These share

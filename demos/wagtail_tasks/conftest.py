@@ -3,6 +3,7 @@ from wagtail.signals import page_published
 
 from pytest_obligation import configure
 from pytest_obligation.integrations.django import django_host
+from pytest_obligation.integrations.django.lock_order import lock_order_pg_locks  # noqa: F401
 from pytest_obligation.integrations.django.receivers import django_receiver_breaker
 from pytest_obligation.integrations.django.selection import DjangoSelectionInspector
 
