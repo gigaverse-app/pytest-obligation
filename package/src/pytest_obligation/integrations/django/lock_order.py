@@ -30,7 +30,7 @@ What it sees, and what it does not:
   thread that started recording. Release preserves acquired locks. Rollback to a
   savepoint preserves previously witnessed edges and restores locks held at entry; a block that fails to open (a nested
   ``durable=True``) is not counted; another alias's blocks are ignored.
-* Only statements Django generates with quoted identifiers, which is what the
+* In SQL mode, only statements Django generates with quoted identifiers, which is what the
   ORM emits. Hand-written SQL is classified only when it quotes its tables
   (``FOR UPDATE OF`` may name an unquoted alias). Leading comments
   (sqlcommenter's, for one) are skipped as PostgreSQL skips them.
@@ -47,9 +47,12 @@ What it sees, and what it does not:
 * Exclusive row locks only in default ``mode="sql"``. Pass ``mode="pg_locks"``
   (or use the ``lock_order_pg_locks`` fixture) on PostgreSQL to observe every
   non-``AccessShareLock`` relation lock held in ``pg_locks`` after each
-  statement inside a transaction — including locks acquired by triggers,
+  statement inside a transaction on persistent user tables — including locks acquired by triggers,
   database functions, foreign-key checks, ``FOR SHARE``, ``LOCK TABLE``, and
-  unquoted SQL.
+  unquoted SQL. Each snapshot shows relation locks. It cannot identify individual
+  locked rows or order multiple relations first seen in the same statement.
+  Start recording before the transaction acquires its locks. Non-public table
+  names include their schema so transactions on separate relations stay distinct.
 * Cross-worker under ``pytest-xdist``: sequences accepted by
   :func:`recording_against_the_ledger` (and the ``lock_order`` /
   ``lock_order_pg_locks`` fixtures) are also forwarded through pytest test
@@ -84,7 +87,9 @@ from pytest_obligation.models import HarnessModel, MutableHarnessModel
 LockOrderMode = Literal["sql", "pg_locks"]
 
 _PG_LOCKS_QUERY = """
-SELECT DISTINCT c.relname
+SELECT DISTINCT CASE WHEN n.nspname = 'public' THEN pg_catalog.quote_ident(c.relname)
+                     ELSE pg_catalog.format('%I.%I', n.nspname, c.relname) END AS identity,
+       CASE WHEN pg_catalog.pg_table_is_visible(c.oid) THEN c.relname END AS visible_name
 FROM pg_catalog.pg_locks l
 JOIN pg_catalog.pg_class c ON c.oid = l.relation
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -95,19 +100,27 @@ WHERE l.pid = pg_catalog.pg_backend_pid()
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND n.nspname NOT LIKE 'pg_temp_%'
   AND l.mode <> 'AccessShareLock'
-ORDER BY c.relname
+ORDER BY identity
 """
 
-_LOCKING_SELECT = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b", re.IGNORECASE)
-_LOCK_OF = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\s+OF\s+((?:(?:\"[^\"]+\"|\w+)(?:\s*,\s*)?)+)", re.IGNORECASE)
+_UPDATE_STRENGTH = r"(?:NO\s+KEY\s+)?UPDATE"
+_ALL_STRENGTHS = rf"(?:{_UPDATE_STRENGTH}|(?:KEY\s+)?SHARE)"
+_LOCKING_SELECT = re.compile(rf"\bFOR\s+{_UPDATE_STRENGTH}\b", re.IGNORECASE)
+_PG_LOCKING_SELECT = re.compile(rf"\bFOR\s+{_ALL_STRENGTHS}\b", re.IGNORECASE)
+_LOCK_OF = re.compile(rf'\bFOR\s+{_ALL_STRENGTHS}\s+OF\s+((?:(?:"[^"]+"|\w+)(?:\s*,\s*)?)+)', re.IGNORECASE)
 _WITHOUT_WAITING = re.compile(r"\b(?:SKIP\s+LOCKED|NOWAIT)\b", re.IGNORECASE)
 _NAME = re.compile(r"\"([^\"]+)\"|(\w+)")
 #: A table in FROM or JOIN, with the alias the statement gives it, if any.
-_FROM_OR_JOIN = re.compile(
-    r"\b(?:FROM|JOIN)\s+(?:ONLY\s+)?\"([^\"]+)\"(?:\s+(?:AS\s+)?(?!(?:ON|WHERE|INNER|LEFT|RIGHT|FULL|CROSS|JOIN|"
+_TABLE_ALIAS = (
+    r"(?:\s+(?:AS\s+)?(?!(?:ON|WHERE|INNER|LEFT|RIGHT|FULL|CROSS|JOIN|"
     r"GROUP|ORDER|LIMIT|FOR|USING|NATURAL|LATERAL|WINDOW|HAVING|UNION|EXCEPT|INTERSECT|OFFSET|FETCH)\b)"
-    r"(\"[^\"]+\"|\w+))?",
-    re.IGNORECASE,
+    r'("[^"]+"|\w+))?'
+)
+_FROM_OR_JOIN = re.compile(r'\b(?:FROM|JOIN)\s+(?:ONLY\s+)?("[^"]+")' + _TABLE_ALIAS, re.IGNORECASE)
+_IDENTIFIER = r'(?:"(?:[^"]|"")+"|[\w$]+)'
+_PG_FROM_OR_JOIN = re.compile(rf"\b(?:FROM|JOIN)\s+(?:ONLY\s+)?({_IDENTIFIER})(?![.\w$])" + _TABLE_ALIAS, re.IGNORECASE)
+_PG_LOCK_TABLE = re.compile(
+    rf"LOCK\s+(?:TABLE\s+)?(?:ONLY\s+)?((?:{_IDENTIFIER}\s*,\s*)*{_IDENTIFIER})(?=\s|;|$)", re.IGNORECASE
 )
 _UPDATE = re.compile(r"UPDATE\s+(?:ONLY\s+)?\"([^\"]+)\"", re.IGNORECASE)
 _DELETE = re.compile(r"DELETE\s+FROM\s+(?:ONLY\s+)?\"([^\"]+)\"", re.IGNORECASE)
@@ -151,10 +164,13 @@ def row_locks(sql: str) -> tuple[RowLock, ...]:
     return tuple(_locks(blank_literals_and_comments(statement_text(sql))))
 
 
-def _locks(text: str) -> list[RowLock]:
+def _locks(text: str, *, pg_locks: bool = False) -> list[RowLock]:
+    if pg_locks and (explicit := _PG_LOCK_TABLE.match(text)):
+        waits = not re.search(r"\bNOWAIT\s*;?\s*$", text[explicit.end() :], re.IGNORECASE)
+        return [RowLock(table=_unquoted(name), waits=waits) for name in re.findall(_IDENTIFIER, explicit[1])]
     if _WITH.match(text):
-        return _locked_by_ctes(text)
-    subqueries = [lock for body in _subquery_bodies(text) for lock in _locks(body)]
+        return _locked_by_ctes(text, pg_locks=pg_locks)
+    subqueries = [lock for body in _subquery_bodies(text) for lock in _locks(body, pg_locks=pg_locks)]
     for pattern in (_UPDATE, _DELETE, _MERGE):
         if match := pattern.match(text):
             return [*subqueries, RowLock(table=match.group(1))]
@@ -162,13 +178,15 @@ def _locks(text: str) -> list[RowLock]:
         # The conflicting row is locked for the update, waiting for another transaction's.
         return [*subqueries, RowLock(table=match.group(1))]
     top_level = _outside_parentheses(text)
-    if not _LOCKING_SELECT.search(top_level):
+    locking_select = _PG_LOCKING_SELECT if pg_locks else _LOCKING_SELECT
+    if not locking_select.search(top_level):
         return subqueries
     waits = not _WITHOUT_WAITING.search(top_level)
-    tables = _FROM_OR_JOIN.findall(top_level)
+    from_or_join = _PG_FROM_OR_JOIN if pg_locks else _FROM_OR_JOIN
+    tables = [(_unquoted(name), _unquoted(alias)) for name, alias in from_or_join.findall(top_level)]
     if scoped := _LOCK_OF.search(top_level):
-        aliases = {_unquoted(alias) or table: table for table, alias in tables} | {table: table for table, _ in tables}
-        named = [quoted or bare for quoted, bare in _NAME.findall(scoped.group(1))]
+        aliases = {alias or table: table for table, alias in tables} | {table: table for table, _ in tables}
+        named = [quoted or bare.translate(_ASCII_LOWER) for quoted, bare in _NAME.findall(scoped.group(1))]
         chosen = [aliases.get(name, name) for name in named]
     else:
         chosen = [table for table, _ in tables]
@@ -176,7 +194,7 @@ def _locks(text: str) -> list[RowLock]:
 
 
 def _unquoted(name: str) -> str:
-    return name[1:-1] if name.startswith('"') else name
+    return name[1:-1].replace('""', '"') if name.startswith('"') else name.translate(_ASCII_LOWER)
 
 
 def _subquery_bodies(text: str) -> list[str]:
@@ -192,7 +210,7 @@ def _subquery_bodies(text: str) -> list[str]:
     return bodies
 
 
-def _locked_by_ctes(text: str) -> list[RowLock]:
+def _locked_by_ctes(text: str, *, pg_locks: bool) -> list[RowLock]:
     """A ``WITH`` statement: each common table expression's locks in order, then the statement they feed."""
     with_clause = _WITH.match(text)
     assert with_clause is not None
@@ -200,13 +218,13 @@ def _locked_by_ctes(text: str) -> list[RowLock]:
     position = with_clause.end()
     while head := _CTE_HEAD.match(text, position):
         end = _closing_parenthesis(text, head.end())
-        locked.extend(_locks(text[head.end() : end].strip()))
+        locked.extend(_locks(text[head.end() : end].strip(), pg_locks=pg_locks))
         position = end + 1
         comma = _CTE_SEPARATOR.match(text, position)
         if comma is None:
             break
         position = comma.end()
-    locked.extend(_locks(text[position:].strip()))
+    locked.extend(_locks(text[position:].strip(), pg_locks=pg_locks))
     return locked
 
 
@@ -257,13 +275,13 @@ def _postgres_in_transaction(database: Any) -> bool:
     return _postgres_transaction_status(database) != 0
 
 
-def _held_relation_locks(database: Any) -> tuple[str, ...]:
+def _held_relation_locks(database: Any) -> dict[str, str | None]:
     """Non-read relation locks currently held by this backend in PostgreSQL ``pg_locks``."""
     raw = database.connection
     assert raw is not None, "an executing Django statement must have an open PostgreSQL connection"
     with raw.cursor() as cursor:
         cursor.execute(_PG_LOCKS_QUERY)
-        return tuple(row[0] for row in cursor.fetchall())
+        return dict(cursor.fetchall())
 
 
 class LockOrderRecorder(MutableHarnessModel):
@@ -323,22 +341,19 @@ class LockOrderRecorder(MutableHarnessModel):
             del self._savepoints[max(0, index) :]
 
     def _observe_pg_locks(self, database: Any, text: str) -> tuple[RowLock, ...]:
-        sql_locks = row_locks(text)
+        sql_locks = tuple(_locks(blank_literals_and_comments(statement_text(text)), pg_locks=True))
         if _postgres_transaction_status(database) != 2:
             return sql_locks
         held_now = _held_relation_locks(database)
         known = {lock.table for step in self._held for lock in step}
         non_waiting_sql = {lock.table for lock in sql_locks if not lock.waits}
         waiting_sql = {lock.table for lock in sql_locks if lock.waits}
-        observed: list[RowLock] = [
-            RowLock(table=table, waits=(table not in non_waiting_sql or table in waiting_sql))
-            for table in held_now
-            if table not in known
+        # A later waiting acquisition clears the exemption from an earlier NOWAIT.
+        observed = [
+            RowLock(table=table, waits=name not in non_waiting_sql or name in waiting_sql)
+            for table, name in held_now.items()
+            if table not in known or name in waiting_sql
         ]
-        # A later waiting lock on a table first acquired via SKIP LOCKED / NOWAIT clears without_waiting.
-        for table in waiting_sql:
-            if table in known and table in held_now:
-                observed.append(RowLock(table=table, waits=True))
         return tuple(observed)
 
     def __call__(
@@ -389,8 +404,10 @@ def record_lock_order(
     if mode == "pg_locks":
         require_postgresql(using, "pg_locks lock-order recording", "it queries PostgreSQL pg_locks")
         recorder = LockOrderRecorder(label=label, using=using, mode=mode)
-    else:
+    elif mode == "sql":
         recorder = LockOrderRecorder(label=label, using=using)
+    else:
+        raise ValueError(f"unknown lock-order mode {mode!r}")
     target = connections[using]
     original_set_autocommit = target.set_autocommit
 
@@ -433,6 +450,8 @@ def recording_against_the_ledger(
     """
     with record_lock_order(label, using, mode=mode) as recorder:
         yield recorder
+    if not recorder.sequences:
+        return
     assert_consistent_lock_order([*LOCK_ORDER_LEDGER, *recorder.sequences])
     LOCK_ORDER_LEDGER.extend(recorder.sequences)
     if LOCK_ORDER_LEDGER is _DEFAULT_LEDGER:

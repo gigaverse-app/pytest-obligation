@@ -15,7 +15,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from graphlib import CycleError, TopologicalSorter
 from itertools import pairwise
-from typing import Any
 
 from pytest_obligation.models import HarnessModel
 
@@ -81,27 +80,9 @@ def record_lock_sequences(sequences: Iterable[LockSequence]) -> None:
 
 def dump_lock_sequences(sequences: Iterable[LockSequence]) -> str:
     """Serialize lock sequences to JSON for transport across xdist worker reports."""
-    payload: list[dict[str, Any]] = [
-        {
-            "label": seq.label,
-            "tables": list(seq.tables),
-            "without_waiting": sorted(seq.without_waiting),
-            "unordered_groups": [sorted(group) for group in seq.unordered_groups],
-        }
-        for seq in sequences
-    ]
-    return json.dumps(payload)
+    return json.dumps([seq.model_dump(mode="json") for seq in sequences])
 
 
 def load_lock_sequences(payload: str) -> list[LockSequence]:
     """Deserialize lock sequences from JSON transported across xdist worker reports."""
-    raw = json.loads(payload)
-    return [
-        LockSequence(
-            label=item["label"],
-            tables=tuple(item["tables"]),
-            without_waiting=frozenset(item.get("without_waiting", ())),
-            unordered_groups=tuple(frozenset(group) for group in item.get("unordered_groups", ())),
-        )
-        for item in raw
-    ]
+    return [LockSequence.model_validate(item) for item in json.loads(payload)]

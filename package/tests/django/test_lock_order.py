@@ -731,3 +731,34 @@ def test_lock_order_pg_locks_fixture_records_consistent_order(two_tables: None, 
         cursor.execute("LOCK TABLE lock_order_a IN EXCLUSIVE MODE")
         cursor.execute("SELECT id FROM lock_order_b WHERE id = 1 FOR SHARE")
     assert [seq.tables for seq in lock_order_pg_locks.sequences] == [("lock_order_a", "lock_order_b")]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT id FROM lock_order_a FOR UPDATE SKIP LOCKED",
+        "SELECT id FROM lock_order_a FOR SHARE NOWAIT",
+        "LOCK TABLE lock_order_a IN EXCLUSIVE MODE NOWAIT",
+    ],
+)
+def test_pg_locks_unquoted_non_waiting_statements(two_tables: None, statement: str) -> None:
+    with record_lock_order("nonwaiting", mode="pg_locks") as recorder, transaction.atomic(), connection.cursor() as cur:
+        _lock("lock_order_b")
+        cur.execute(statement)
+    assert_consistent_lock_order(
+        [*recorder.sequences, LockSequence(label="reverse", tables=("lock_order_a", "lock_order_b"))]
+    )
+    assert recorder.sequences[0].without_waiting == {"lock_order_a"}
+
+
+def test_pg_locks_distinguishes_same_named_tables_in_two_schemas(two_tables: None) -> None:
+    with connection.cursor() as cur:
+        cur.execute("CREATE SCHEMA lock_order_other")
+        try:
+            cur.execute("CREATE TABLE lock_order_other.lock_order_a (id int)")
+            with record_lock_order("qualified", mode="pg_locks") as recorder, transaction.atomic():
+                cur.execute("LOCK TABLE public.lock_order_a")
+                cur.execute("LOCK TABLE lock_order_other.lock_order_a")
+            assert [seq.tables for seq in recorder.sequences] == [("lock_order_a", "lock_order_other.lock_order_a")]
+        finally:
+            cur.execute("DROP SCHEMA lock_order_other CASCADE")

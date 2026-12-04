@@ -261,16 +261,7 @@ class _LockOrderLedger:
         self.error: str | None = None
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-        key = (
-            "obligation_lock_order_call"
-            if report.when == "call"
-            else "obligation_lock_order_teardown"
-            if report.when == "teardown"
-            else None
-        )
-        if key is None:
-            return
-        payload = dict(report.user_properties).get(key)
+        payload = dict(report.user_properties).get("obligation_lock_order")
         if isinstance(payload, str):
             self.sequences.extend(load_lock_sequences(payload))
 
@@ -295,25 +286,36 @@ class _LockOrderLedger:
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
-    with capture_histories() as evidence, capture_lock_sequences() as lock_sequences:
+    with capture_histories() as evidence:
         try:
             yield
         finally:
             if evidence:
                 # User properties survive xdist and are also retained in JUnit artifacts.
                 item.user_properties.append(("obligation_histories", json.dumps(evidence)))
-            if lock_sequences:
-                item.user_properties.append(("obligation_lock_order_call", dump_lock_sequences(lock_sequences)))
+
+
+_LOCK_SEQUENCES = pytest.StashKey[list[LockSequence]]()
 
 
 @pytest.hookimpl(wrapper=True)
-def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, None, None]:
-    with capture_lock_sequences() as lock_sequences:
+def pytest_runtest_protocol(item: pytest.Item) -> Generator[None, object, object]:
+    with capture_lock_sequences() as sequences:
+        item.stash[_LOCK_SEQUENCES] = sequences
         try:
-            yield
+            return (yield)
         finally:
-            if lock_sequences:
-                item.user_properties.append(("obligation_lock_order_teardown", dump_lock_sequences(lock_sequences)))
+            del item.stash[_LOCK_SEQUENCES]
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    # Send each phase's accepted transactions once, including work done by fixture setup.
+    if sequences := item.stash.get(_LOCK_SEQUENCES, None):
+        report.user_properties.append(("obligation_lock_order", dump_lock_sequences(sequences)))
+        sequences.clear()
+    return report
 
 
 def _shorten(reason: str, limit: int = 110) -> str:
