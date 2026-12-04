@@ -469,3 +469,22 @@ def test_crash_during_recovery_design_errors_and_positive_controls(ledger_host: 
             ref.INERT_DELIVERY, _retry(ref.fail_with_atomic_handoff).model_copy(update={"crash_recovery": True})
         )
     assert not isinstance(error.value, HistoriesDiverged)
+
+
+def test_double_fault_requires_the_original_transition_fault_on_replay(ledger_host: Host) -> None:
+    lost_once = False
+
+    @contextmanager
+    def lose_only_once(lose_at: int | None) -> Iterator[Any]:
+        nonlocal lost_once
+        with ref.ledger_reply_breaker(None if lost_once else lose_at) as replies:
+            if lose_at is not None:
+                lost_once = True
+            yield replies
+
+    history = _retry(ref.fail_with_atomic_handoff).model_copy(update={"crash_recovery": True})
+    with (
+        hosted(ledger_host.model_copy(update={"reply_breaker": lose_only_once})),
+        pytest.raises(AssertionError, match="the reply to commit 1 was lost.*did not reproduce the transition fault"),
+    ):
+        assert_crash_at_every_commit_converges(ref.SPLIT_RECLAIMING_RECOVERY_DELIVERY, history)

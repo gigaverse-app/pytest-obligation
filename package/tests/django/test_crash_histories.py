@@ -30,6 +30,7 @@ from pytest_obligation.crash_histories import (
     ExternalCall,
     HandoffHistory,
     assert_crash_at_every_commit_converges,
+    assert_histories_converge,
     assert_pinned_outcomes,
     crash_histories,
 )
@@ -259,9 +260,9 @@ def test_crash_during_recovery_converges_on_postgresql() -> None:
     retry = _history(ref.classify_retryable_failure_atomically).model_copy(update={"crash_recovery": True})
     runs = crash_histories(ref.RETRY_DELIVERY, retry)
     assert any("recovery died after commit 1" in run.label for run in runs)
-    _converges(ref.RETRY_DELIVERY, retry)
+    assert_histories_converge(retry.name, runs)
 
     notify = _notifying(ref.complete_attempt_notifying_once, "notify_once").model_copy(update={"crash_recovery": True})
     notify_runs = crash_histories(ref.NOTIFYING_ONCE_DELIVERY, notify)
     assert any("recovery died after external call 1" in run.label for run in notify_runs)
-    _converges(ref.NOTIFYING_ONCE_DELIVERY, notify)
+    assert_histories_converge(notify.name, notify_runs)
