@@ -150,6 +150,13 @@ def django_host(
     from pytest_obligation.integrations.django.retry_budget import assert_selection_has_no_retry_budget
     from pytest_obligation.integrations.django.selection import DjangoSelectionInspector
     from pytest_obligation.integrations.django.selection_cases import selection_completeness_cases
+    from pytest_obligation.models import ObligationContractDesignError
+
+    resolved_aliases: tuple[str, ...] | None = None
+    if database_aliases is not None:
+        resolved_aliases = tuple(dict.fromkeys(database_aliases))
+        if not resolved_aliases:
+            raise ObligationContractDesignError("django_host database_aliases needs at least one database alias")
 
     sweep_proofs: tuple[Callable[[Any], None], ...] = ()
     if lifecycle_proofs:
@@ -164,10 +171,10 @@ def django_host(
     worker_killer = (
         functools.partial(
             django_worker_killer,
-            aliases=database_aliases,
+            aliases=resolved_aliases,
             fail_on_unobserved=strict_commit_visibility,
         )
-        if database_aliases is not None or strict_commit_visibility
+        if resolved_aliases is not None or strict_commit_visibility
         else django_worker_killer
     )
     return Host(
@@ -175,7 +182,7 @@ def django_host(
         database_marks=functools.partial(
             _database_marks,
             serialized_rollback=serialized_rollback,
-            databases=tuple(database_aliases) if database_aliases is not None else None,
+            databases=resolved_aliases,
         ),
         in_transaction=_in_transaction,
         worker_killer=worker_killer,

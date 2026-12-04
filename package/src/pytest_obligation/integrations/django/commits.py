@@ -79,9 +79,12 @@ class DjangoWorker(CommitWorker):
 
 
 # Process-wide hook for detecting commits on unwatched aliases or background threads while a killer is active.
+# _active_entries is an immutable copy-on-write snapshot so the hot SQL path never acquires _observer_lock.
 _observer_lock = threading.RLock()
 _active_observers: dict[object, tuple[frozenset[tuple[int, str]], DjangoWorker]] = {}
+_active_entries: tuple[tuple[frozenset[tuple[int, str]], DjangoWorker], ...] = ()
 _observer_hooks = ExitStack()
+_NON_PG_WRITE_KEYWORDS = frozenset({"INSERT", "UPDATE", "DELETE", "MERGE"})
 
 
 def _record_unobserved(alias: str, detail: str) -> None:
@@ -89,7 +92,7 @@ def _record_unobserved(alias: str, detail: str) -> None:
     tname = threading.current_thread().name
     key = (tid, alias)
     with _observer_lock:
-        for watched, worker in _active_observers.values():
+        for watched, worker in _active_entries:
             if key not in watched:
                 worker.unobserved_commits.append(
                     UnobservedCommit(alias=alias, thread_id=tid, thread_name=tname, detail=detail)
@@ -98,8 +101,27 @@ def _record_unobserved(alias: str, detail: str) -> None:
 
 def _is_unwatched(alias: str) -> bool:
     key = (threading.get_ident(), alias)
-    with _observer_lock:
-        return any(key not in watched for watched, _ in _active_observers.values())
+    return any(key not in watched for watched, _ in _active_entries)
+
+
+def _unobserved_statement_detail(cursor: CursorWrapper, sql: str) -> str | None:
+    """Return a commit description when an unwatched statement just committed, or None."""
+    if cursor.db.vendor == "postgresql":
+        raw = cursor.db.connection
+        if raw is not None and int(raw.info.transaction_status) != 0:
+            return None
+        if (cursor.cursor.statusmessage or "") == "COMMIT":
+            return "COMMIT"
+        write = row_write(sql, cursor)
+        return str(write) if write is not None else None
+    if not cursor.db.get_autocommit():
+        return None
+    keyword = leading_keyword(sql)
+    if keyword == "COMMIT":
+        return "COMMIT"
+    if keyword in _NON_PG_WRITE_KEYWORDS and (cursor.rowcount or 0) > 0:
+        return f"{keyword} ?"
+    return None
 
 
 def _install_unobserved_hooks(stack: ExitStack) -> None:
@@ -109,7 +131,8 @@ def _install_unobserved_hooks(stack: ExitStack) -> None:
 
     def guarded_commit(db: BaseDatabaseWrapper) -> Any:
         result = original_commit(db)
-        _record_unobserved(db.alias, "COMMIT")
+        if _is_unwatched(db.alias):
+            _record_unobserved(db.alias, "COMMIT")
         return result
 
     def guarded_exec(original: Callable[..., Any]) -> Callable[..., Any]:
@@ -118,17 +141,11 @@ def _install_unobserved_hooks(stack: ExitStack) -> None:
             if not _is_unwatched(alias):
                 return original(cursor, sql, params)
             result = original(cursor, sql, params)
-            raw = cursor.db.connection
-            tx_status = int(getattr(getattr(raw, "info", None), "transaction_status", 0)) if raw is not None else 0
             # Only report commits that already landed (autocommit or raw SQL COMMIT); uncommitted writes
             # inside an explicit transaction will be reported by guarded_commit if and when they commit.
-            if tx_status == 0:
-                if (cursor.cursor.statusmessage or "") == "COMMIT":
-                    _record_unobserved(alias, "COMMIT")
-                else:
-                    write = row_write(sql, cursor)
-                    if write is not None:
-                        _record_unobserved(alias, str(write))
+            detail = _unobserved_statement_detail(cursor, sql)
+            if detail is not None:
+                _record_unobserved(alias, detail)
             return result
 
         return wrapped
@@ -140,6 +157,7 @@ def _install_unobserved_hooks(stack: ExitStack) -> None:
 
 @contextmanager
 def _watching_unobserved(worker: DjangoWorker, aliases: tuple[str, ...]) -> Iterator[None]:
+    global _active_entries
     tid = threading.get_ident()
     watched = frozenset((tid, alias) for alias in aliases)
     token = object()
@@ -149,11 +167,13 @@ def _watching_unobserved(worker: DjangoWorker, aliases: tuple[str, ...]) -> Iter
                 _install_unobserved_hooks(installing)
                 _observer_hooks.enter_context(installing.pop_all())
         _active_observers[token] = (watched, worker)
+        _active_entries = tuple(_active_observers.values())
     try:
         yield
     finally:
         with _observer_lock:
             del _active_observers[token]
+            _active_entries = tuple(_active_observers.values())
             if not _active_observers:
                 _observer_hooks.close()
 

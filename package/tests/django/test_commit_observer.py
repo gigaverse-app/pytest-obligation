@@ -471,9 +471,33 @@ def test_unobserved_commits_on_unwatched_alias_and_background_thread_are_detecte
             pool.submit(write_in_thread).result(timeout=10)
 
     # Design errors for invalid aliases.
+    from pytest_obligation.integrations.django import django_host
+
+    with pytest.raises(ObligationContractDesignError, match="at least one database alias"):
+        django_host(production_packages={"myapp"}, database_aliases=())
     with pytest.raises(ObligationContractDesignError, match="at least one database alias"):
         with django_worker_killer(None, aliases=()):
             pass
     with pytest.raises(ObligationContractDesignError, match="unconfigured database aliases"):
         with django_worker_killer(None, aliases=("missing_alias",)):
             pass
+
+
+def test_unobserved_statement_detail_handles_non_postgresql_cursors() -> None:
+    from types import SimpleNamespace
+
+    from pytest_obligation.integrations.django.commits import _unobserved_statement_detail
+
+    # Non-PostgreSQL cursors (such as sqlite3) do not expose psycopg's .info or .statusmessage.
+    sqlite_autocommit: Any = SimpleNamespace(
+        db=SimpleNamespace(vendor="sqlite", get_autocommit=lambda: True),
+        rowcount=1,
+    )
+    assert _unobserved_statement_detail(sqlite_autocommit, "INSERT INTO items VALUES (1)") == "INSERT ?"
+    assert _unobserved_statement_detail(sqlite_autocommit, "SELECT 1") is None
+
+    sqlite_in_tx: Any = SimpleNamespace(
+        db=SimpleNamespace(vendor="sqlite", get_autocommit=lambda: False),
+        rowcount=1,
+    )
+    assert _unobserved_statement_detail(sqlite_in_tx, "INSERT INTO items VALUES (1)") is None
