@@ -232,3 +232,11 @@ def test_concurrent_supersede_fails_positive_control_when_interleaver_skips_supe
     )
     with pytest.raises(AssertionError, match="returned without running supersede"):
         assert_concurrent_supersede_does_not_write(binding)
+
+
+def test_concurrent_supersede_requires_the_interleaver_to_run_the_worker() -> None:
+    binding = reference_snapshot_binding().model_copy(
+        update={"interleave_supersede": lambda _first, second: (None, second())}
+    )
+    with pytest.raises(AssertionError, match="without running run_with_snapshot"):
+        assert_concurrent_supersede_does_not_write(binding)

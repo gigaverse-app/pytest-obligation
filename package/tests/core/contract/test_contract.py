@@ -1191,9 +1191,9 @@ def test_suite_cases_are_exactly_what_pytest_collects_from_the_generated_suite()
     assert collected == [param.id for param in suite_cases(REFERENCE_CONTRACT)], output
 
 
-def test_the_conforming_reference_suite_passes_every_generated_case() -> None:
+def test_the_conforming_reference_suite_reports_the_unconfigured_race() -> None:
     outcomes, output, code = _run_reference_cases("conforming")
-    assert outcomes == {"passed": _generated_case_count() - 3, "xfailed": 3}, output
+    assert outcomes == {"passed": _generated_case_count() - 4, "xfailed": 3, "skipped": 1}, output
     assert code == pytest.ExitCode.OK, output
 
 
@@ -1601,3 +1601,10 @@ def test_generated_handoff_proof_rejects_missing_outcome_even_with_a_known_gap(l
     case = _params_by_id(contract_cases(contract))["handoff-retryable failure-assert_crash_at_every_commit_converges"]
     with pytest.raises(ValueError, match="declare expected independently"):
         case.values[0].run()
+
+
+def test_unconfigured_concurrent_snapshot_case_reports_no_execution() -> None:
+    contract = _contract(profiles=dispositions(F=Claim(), E=Claim()), snapshot=snapshot_binding)
+    params = _params_by_id(contract_cases(contract))
+    with pytest.raises(pytest.skip.Exception, match="interleave_supersede"):
+        params["E-assert_concurrent_supersede_does_not_write"].values[0].run()

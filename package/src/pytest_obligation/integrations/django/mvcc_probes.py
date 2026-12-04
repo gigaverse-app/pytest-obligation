@@ -36,6 +36,7 @@ from typing import Any, Generic, Literal, TypeAlias, TypeVar
 
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
 from django.db.backends.base.base import BaseDatabaseWrapper
+from django.db.backends.postgresql.base import DatabaseWrapper
 from django.db.backends.postgresql.psycopg_any import sql as pg_sql
 
 from pytest_obligation.crash_histories import ExternalCall, _seam_hook
@@ -316,7 +317,9 @@ def _wait_for_second_or_block(
     fast_wait = min(0.01, max(0.0, deadline - time.monotonic()))
     if second_done.wait(timeout=fast_wait):
         return False
-    probe_conn: Any = database.get_new_connection(database.get_connection_params())
+    # Own a driver connection. Django's get_new_connection() can check one out
+    # of a pool, where closing the raw connection would leak the pool slot.
+    probe_conn: Any = DatabaseWrapper.Database.connect(**database.get_connection_params())
     try:
         probe_conn.autocommit = True
         with probe_conn.cursor() as probe_cursor:
@@ -364,27 +367,30 @@ def interleave_at_sql_boundary(
     assert on_match >= 1, "on_match must be at least 1"
     assert timeout > 0, "timeout must be positive"
 
-    first_pid = _backend_pid(using)
     predicate = _sql_predicate(match)
     matches = 0
-    fired = 0
     second_blocked = False
     worker: _BoundedWorker[SecondT] | None = None
 
     def trigger_second() -> None:
-        nonlocal fired, second_blocked, worker
-        fired += 1
+        nonlocal second_blocked, worker
         deadline = time.monotonic() + timeout
         worker = _BoundedWorker(second, using=using, timeout=timeout, name="sql-interleave-second")
         second_pid = worker.start_and_wait_pid(deadline - time.monotonic())
         if second_pid is not None:
             second_blocked = _wait_for_second_or_block(
                 database,
-                first_pid,
+                database.connection.info.backend_pid,
                 second_pid,
                 worker.done,
                 deadline=deadline,
             )
+            if not second_blocked and not worker.done.is_set():
+                raise TimeoutError(
+                    f"second() neither finished nor blocked on first() at the SQL boundary within {timeout:g}s"
+                )
+        if worker.errors:
+            raise worker.errors[0]
 
     def wrapper(
         execute: Callable[..., Any],
@@ -395,7 +401,7 @@ def interleave_at_sql_boundary(
     ) -> Any:
         nonlocal matches
         is_target = False
-        if fired == 0 and predicate(_sql_text(sql, database.connection)):
+        if worker is None and predicate(_sql_text(sql, database.connection)):
             matches += 1
             is_target = matches == on_match
         if is_target and when == "before":
@@ -413,7 +419,7 @@ def interleave_at_sql_boundary(
             worker.join(timeout)
     if worker is not None and worker.errors:
         raise worker.errors[0]
-    assert fired == 1 and worker is not None, (
+    assert worker is not None, (
         f"SQL boundary interleaver positive control failed: first() executed {matches} SQL statement(s) "
         f"matching {match!r}, never reaching match {on_match}, so second() never ran"
     )

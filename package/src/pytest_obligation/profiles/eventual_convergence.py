@@ -30,6 +30,7 @@ independently callable so an adopter declares only what it implements.
 from collections.abc import Callable
 from typing import Any
 
+from pytest_obligation._interleave import Interleaver, checked_interleave
 from pytest_obligation.binding import (
     INVOCATION_AUTHORING_OPERATIONS,
     assert_binding_reaches_production,
@@ -86,7 +87,7 @@ class SupersededSnapshot(HarnessModel):
     #: When supplied, :func:`assert_concurrent_supersede_does_not_write` runs
     #: ``run_with_snapshot`` interleaved with ``supersede`` on a concurrent
     #: boundary so check-then-act staleness guards fail deterministically.
-    interleave_supersede: Callable[[Callable[[], Any], Callable[[], Any]], tuple[Any, Any]] | None = None
+    interleave_supersede: Interleaver | None = None
 
 
 def assert_snapshot_transitions_are_production_bound(snapshot: SupersededSnapshot) -> None:
@@ -179,21 +180,17 @@ def assert_concurrent_supersede_does_not_write(snapshot: SupersededSnapshot) -> 
     if snapshot.interleave_supersede is None:
         return
     worker_input = snapshot.take_snapshot()
-    supersede_ran = False
 
     def run_supersede() -> Any:
-        nonlocal supersede_ran
         snapshot.supersede()
-        supersede_ran = True
         return snapshot.observe()
 
-    _worker_result, after_supersede = snapshot.interleave_supersede(
+    _, after_supersede = checked_interleave(
+        snapshot.interleave_supersede,
         lambda: snapshot.run_with_snapshot(worker_input),
         run_supersede,
-    )
-    assert supersede_ran, (
-        f"{snapshot.name}: interleave_supersede returned without running supersede(), "
-        f"so the concurrent supersession proof never exercised a race"
+        label=f"{snapshot.name}: interleave_supersede",
+        operations=("run_with_snapshot()", "supersede()"),
     )
     final = snapshot.observe()
     assert final == after_supersede, (

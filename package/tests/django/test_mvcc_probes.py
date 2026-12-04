@@ -12,6 +12,7 @@ Every test runs against real PostgreSQL concurrency:
 """
 
 import re
+import threading
 from collections.abc import Iterator
 from uuid import UUID, uuid4
 
@@ -415,3 +416,19 @@ def test_sql_boundary_interleaver_supports_before_boundary_regex_and_positive_co
             _read_parent,
             match="NON_EXISTENT_TABLE",
         )
+
+
+def test_interleaver_refuses_to_resume_without_a_confirmed_database_wait(mvcc_tables: None) -> None:
+    first_finished = threading.Event()
+
+    def first() -> None:
+        try:
+            _read_parent()
+        finally:
+            first_finished.set()
+
+    def waiting_in_python() -> None:
+        assert first_finished.wait(3)
+
+    with pytest.raises(TimeoutError, match="second.*neither finished nor blocked"):
+        interleave_at_sql_boundary(first, waiting_in_python, match='FROM "mvcc_parent"', timeout=0.25)

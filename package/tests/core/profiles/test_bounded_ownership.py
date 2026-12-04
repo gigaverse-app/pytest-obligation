@@ -834,3 +834,9 @@ def test_claim_interleaver_reports_claim_errors_and_preserves_positive_control_a
         assert_claim_is_exclusive_across_connections(
             _binding(_LockedClaims()).model_copy(update={"claim_interleaver": fails_positive_control})
         )
+
+
+def test_claim_interleaver_cannot_invent_a_losing_claim() -> None:
+    binding = _binding(_LockedClaims()).model_copy(update={"claim_interleaver": lambda first, _second: (first(), None)})
+    with pytest.raises(AssertionError, match="without running second claim"):
+        assert_claim_is_exclusive_across_connections(binding)

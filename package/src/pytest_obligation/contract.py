@@ -226,6 +226,7 @@ from pytest_obligation.profiles.eventual_convergence import (
     SNAPSHOT_PROOFS,
     ConvergentWrite,
     SupersededSnapshot,
+    assert_concurrent_supersede_does_not_write,
     assert_convergence_bindings_are_production_bound,
 )
 from pytest_obligation.profiles.fact_derived_obligations import (
@@ -1269,6 +1270,8 @@ def _proof_runner(factory: Callable[[], Any], proof: Callable[[Any], None]) -> C
         with _entered(factory) as binding:
             if isinstance(binding, ReplaySafeEffect):
                 binding.require_expected_outcome()
+            if proof is assert_concurrent_supersede_does_not_write and binding.interleave_supersede is None:
+                pytest.skip("interleave_supersede is unconfigured for this snapshot binding")
             proof(binding)
 
     return run
