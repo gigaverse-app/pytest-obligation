@@ -6,14 +6,13 @@ produce :class:`LockSequence` instances and check them with
 :func:`assert_consistent_lock_order`. Sequences accepted into a process ledger
 are also queued for the next pytest phase report, including recordings from
 threads started by the test. The xdist controller checks the merged graph at
-session end. Explicit captures can inspect sequences in their own context.
+session end.
 """
 
 import json
 from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from graphlib import CycleError, TopologicalSorter
 from itertools import pairwise
 
@@ -57,9 +56,6 @@ def assert_consistent_lock_order(sequences: Iterable[LockSequence]) -> None:
         ) from None
 
 
-_sink: ContextVar[list[LockSequence] | None] = ContextVar("obligation_lock_order", default=None)
-
-
 # Pytest runs one item per worker process. Recorder threads in that worker
 # publish completed batches to the same queue, even without a copied Context.
 _ReportQueue = deque[tuple[LockSequence, ...]]
@@ -79,26 +75,14 @@ def capture_lock_reports() -> Iterator[_ReportQueue]:
         _reports = previous
 
 
-@contextmanager
-def capture_lock_sequences() -> Iterator[list[LockSequence]]:
-    """Capture accepted lock sequences emitted during a test phase for cross-worker merging."""
-    captured: list[LockSequence] = []
-    token = _sink.set(captured)
-    try:
-        yield captured
-    finally:
-        _sink.reset(token)
-
-
 def record_lock_sequences(sequences: Iterable[LockSequence]) -> None:
-    """Publish accepted sequences to the active pytest session and local capture."""
+    """Publish accepted sequences to the active pytest session."""
     queue = _reports
-    if queue is not None:
-        sequences = tuple(sequences)
-        queue.append(sequences)
-    sink = _sink.get()
-    if sink is not None:
-        sink.extend(sequences)
+    if queue is None:
+        return
+    batch = tuple(sequences)
+    if batch:
+        queue.append(batch)
 
 
 def dump_lock_sequences(sequences: Iterable[LockSequence]) -> str:

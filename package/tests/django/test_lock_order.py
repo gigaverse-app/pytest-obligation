@@ -18,6 +18,7 @@ from pytest_obligation.integrations._internal.postgres_sql import bare_identifie
 from pytest_obligation.integrations.django import lifecycle_references as ref
 from pytest_obligation.integrations.django import lock_order as lock_order_module
 from pytest_obligation.integrations.django.lock_order import (
+    LockOrderRecorder,
     LockSequence,
     RowLock,
     assert_consistent_lock_order,
@@ -726,7 +727,9 @@ def test_pg_locks_mode_preserves_skip_locked_and_savepoint_rollback(two_tables: 
             cursor.execute('DROP TABLE IF EXISTS "lock_order_c"')
 
 
-def test_lock_order_pg_locks_fixture_records_consistent_order(two_tables: None, lock_order_pg_locks: Any) -> None:
+def test_lock_order_pg_locks_fixture_records_consistent_order(
+    two_tables: None, lock_order_pg_locks: LockOrderRecorder
+) -> None:
     with transaction.atomic(), connection.cursor() as cursor:
         cursor.execute("LOCK TABLE lock_order_a IN EXCLUSIVE MODE")
         cursor.execute("SELECT id FROM lock_order_b WHERE id = 1 FOR SHARE")
@@ -751,14 +754,61 @@ def test_pg_locks_unquoted_non_waiting_statements(two_tables: None, statement: s
     assert recorder.sequences[0].without_waiting == {"lock_order_a"}
 
 
+def test_pg_locks_unquoted_waiting_dml_clears_skip_locked_exemption(two_tables: None) -> None:
+    with record_lock_order("upgrade", mode="pg_locks") as recorder, transaction.atomic(), connection.cursor() as cur:
+        _lock("lock_order_b")
+        cur.execute("SELECT id FROM lock_order_a WHERE id = 1 FOR UPDATE SKIP LOCKED")
+        cur.execute("UPDATE lock_order_a SET id = 1 WHERE id = 1")
+    assert recorder.sequences[0].without_waiting == frozenset()
+    with pytest.raises(AssertionError, match="deadlock"):
+        assert_consistent_lock_order(
+            [*recorder.sequences, LockSequence(label="reverse", tables=("lock_order_a", "lock_order_b"))]
+        )
+
+
 def test_pg_locks_distinguishes_same_named_tables_in_two_schemas(two_tables: None) -> None:
     with connection.cursor() as cur:
         cur.execute("CREATE SCHEMA lock_order_other")
         try:
-            cur.execute("CREATE TABLE lock_order_other.lock_order_a (id int)")
+            cur.execute("CREATE TABLE lock_order_other.lock_order_a (id int PRIMARY KEY)")
+            cur.execute("INSERT INTO lock_order_other.lock_order_a VALUES (1)")
             with record_lock_order("qualified", mode="pg_locks") as recorder, transaction.atomic():
                 cur.execute("LOCK TABLE public.lock_order_a")
                 cur.execute("LOCK TABLE lock_order_other.lock_order_a")
             assert [seq.tables for seq in recorder.sequences] == [("lock_order_a", "lock_order_other.lock_order_a")]
+
+            for non_waiting_sql in (
+                "LOCK TABLE lock_order_other.lock_order_a IN EXCLUSIVE MODE NOWAIT",
+                "SELECT id FROM lock_order_other.lock_order_a WHERE id = 1 FOR UPDATE SKIP LOCKED",
+            ):
+                with record_lock_order("qualified-nowait", mode="pg_locks") as non_waiting, transaction.atomic():
+                    cur.execute("LOCK TABLE public.lock_order_a")
+                    cur.execute(non_waiting_sql)
+                assert non_waiting.sequences[0].without_waiting == {"lock_order_other.lock_order_a"}
+
+            with record_lock_order("qualified-upgrade", mode="pg_locks") as upgraded, transaction.atomic():
+                cur.execute("LOCK TABLE public.lock_order_a")
+                cur.execute("SELECT id FROM lock_order_other.lock_order_a WHERE id = 1 FOR UPDATE SKIP LOCKED")
+                cur.execute("UPDATE lock_order_other.lock_order_a SET id = 1 WHERE id = 1")
+            assert upgraded.sequences[0].without_waiting == frozenset()
         finally:
             cur.execute("DROP SCHEMA lock_order_other CASCADE")
+
+
+def test_pg_locks_and_sql_modes_agree_on_mixed_case_public_table_identity(two_tables: None) -> None:
+    with connection.cursor() as cur:
+        cur.execute('CREATE TABLE "LockOrderMixed" (id integer PRIMARY KEY)')
+        cur.execute('INSERT INTO "LockOrderMixed" VALUES (1)')
+        try:
+            with record_lock_order("sql-mode", mode="sql") as sql_rec, transaction.atomic():
+                cur.execute('SELECT id FROM "lock_order_a" WHERE id = 1 FOR UPDATE')
+                cur.execute('SELECT id FROM "LockOrderMixed" WHERE id = 1 FOR UPDATE')
+            with record_lock_order("pg-locks-mode", mode="pg_locks") as pg_rec, transaction.atomic():
+                cur.execute('SELECT id FROM "LockOrderMixed" WHERE id = 1 FOR UPDATE')
+                cur.execute('SELECT id FROM "lock_order_a" WHERE id = 1 FOR UPDATE')
+            assert [seq.tables for seq in sql_rec.sequences] == [("lock_order_a", "LockOrderMixed")]
+            assert [seq.tables for seq in pg_rec.sequences] == [("LockOrderMixed", "lock_order_a")]
+            with pytest.raises(AssertionError, match="deadlock"):
+                assert_consistent_lock_order([*sql_rec.sequences, *pg_rec.sequences])
+        finally:
+            cur.execute('DROP TABLE IF EXISTS "LockOrderMixed"')

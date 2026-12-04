@@ -4,8 +4,10 @@ import pytest
 
 from pytest_obligation.lock_order import (
     LockSequence,
+    capture_lock_reports,
     dump_lock_sequences,
     load_lock_sequences,
+    record_lock_sequences,
 )
 
 
@@ -19,6 +21,12 @@ def test_lock_sequence_serialization_round_trip() -> None:
         )
     ]
     assert load_lock_sequences(dump_lock_sequences(sequences)) == sequences
+
+
+def test_record_lock_sequences_ignores_empty_batches() -> None:
+    with capture_lock_reports() as queue:
+        record_lock_sequences(())
+        assert list(queue) == []
 
 
 def test_opposing_lock_orders_across_xdist_workers_fail_session(pytester: pytest.Pytester) -> None:
