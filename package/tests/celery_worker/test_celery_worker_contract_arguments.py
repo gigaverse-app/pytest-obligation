@@ -96,3 +96,73 @@ def test_worker_preserves_none_observed_before_in_run_recovery(monkeypatch):
     )
     assert history.run("task_prerun") == ("job", 1, None)
     assert history.observe("job") == "settled"
+
+
+def test_worker_history_skips_redundant_recovery_worker_only_on_clean_empty_baseline(monkeypatch) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from pytest_obligation.integrations import celery_worker
+
+    starts: list[str | None] = []
+    queues_empty = True
+
+    @contextmanager
+    def fake_worker(_app, *, fault=None, marker=None, **_kwargs):
+        starts.append(fault)
+        if fault is not None and marker is not None:
+            marker.touch()
+        yield SimpleNamespace(returncode=0, poll=lambda: 0)
+
+    monkeypatch.setattr(celery_worker, "running_worker", fake_worker)
+    monkeypatch.setattr(celery_worker, "_broker_queues_empty", lambda *_args, **_kwargs: queues_empty)
+
+    baseline = worker_history(
+        name="clean baseline",
+        app="test:app",
+        task="send",
+        send=lambda: "job-1",
+        observe=lambda _: "done",
+        settled=lambda _: True,
+        initial="pending",
+        expected="done",
+        quiet=0,
+    )
+    # Clean baseline with empty queues: recover() skips spawning a redundant second worker.
+    assert baseline.run(None) == ("job-1", 0)
+    baseline.recover("job-1")
+    assert starts == [None]
+
+    # Fault run: recover() ALWAYS spawns a real recovery worker.
+    starts.clear()
+    assert baseline.run("task_prerun") == ("job-1", 1, "done")
+    baseline.recover("job-1")
+    assert starts == ["task_prerun", None]
+
+    # Baseline leaving a message queued: recover() spawns a real recovery worker.
+    starts.clear()
+    queues_empty = False
+    assert baseline.run(None) == ("job-1", 0)
+    baseline.recover("job-1")
+    assert starts == [None, None]
+
+    # Custom recovery callback: recover() ALWAYS spawns a real recovery worker and invokes it.
+    starts.clear()
+    queues_empty = True
+    recovered: list[str] = []
+    with_recovery = worker_history(
+        name="with sweep",
+        app="test:app",
+        task="send",
+        send=lambda: "job-2",
+        observe=lambda _: "done",
+        settled=lambda _: True,
+        recovery=recovered.append,
+        initial="pending",
+        expected="done",
+        quiet=0,
+    )
+    assert with_recovery.run(None) == ("job-2", 0)
+    with_recovery.recover("job-2")
+    assert starts == [None, None]
+    assert recovered == ["job-2"]

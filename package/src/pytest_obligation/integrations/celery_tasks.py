@@ -46,7 +46,6 @@ application importable by the worker, and Linux or macOS: the stages are
 reached through the prefork pool.
 """
 
-import importlib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
@@ -57,6 +56,7 @@ from pytest_obligation.integrations.celery_worker import (
     DEATH_POINTS,
     FAILURE_POINTS,
     SIGKILL_DEATH_POINTS,
+    _load_application,
     worker_contract,
     worker_history,
 )
@@ -153,8 +153,7 @@ def _reasons(rows: Mapping[str, TaskOutcome]) -> list[str]:
 
 def _resolve(app: str, task: Any) -> Any:
     """The task as the worker will import it, from the application the worker runs."""
-    module, _, attribute = app.partition(":")
-    application = getattr(importlib.import_module(module), attribute or "app")
+    application = _load_application(app)
     name = task if isinstance(task, str) else task.name
     assert name in application.tasks, (
         f"{app} has no task {name!r}: pass the task registered on the application the worker runs"
