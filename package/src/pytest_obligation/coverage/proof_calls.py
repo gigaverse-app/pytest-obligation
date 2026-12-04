@@ -8,9 +8,9 @@ It does not resolve local proof aliases or reflective getattr calls.
 import ast
 from collections.abc import Iterator, Mapping
 
+from pytest_obligation._internal.python_source import within_packages
 from pytest_obligation.coverage.project import dotted_parts, terminal_name
 from pytest_obligation.models import HarnessModel
-from pytest_obligation.worker_death import module_in_packages
 
 # Equality/reporting helpers do not exercise a generated guarantee.
 _NOT_PROOFS = frozenset({"assert_observation"})
@@ -44,16 +44,16 @@ def _harness_names(tree: ast.Module) -> tuple[set[str], set[str]]:
             for alias in node.names:
                 bound = alias.asname or alias.name
                 if (
-                    module_in_packages(node.module, _HARNESS_PACKAGES)
+                    within_packages(node.module, _HARNESS_PACKAGES)
                     and alias.name.startswith("assert_")
                     and alias.name not in _NOT_PROOFS
                 ):
                     proofs.add(bound)
-                elif module_in_packages(f"{node.module}.{alias.name}", _HARNESS_PACKAGES) and alias.name.islower():
+                elif within_packages(f"{node.module}.{alias.name}", _HARNESS_PACKAGES) and alias.name.islower():
                     modules.add(bound)
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if module_in_packages(alias.name, _HARNESS_PACKAGES) and alias.asname:
+                if within_packages(alias.name, _HARNESS_PACKAGES) and alias.asname:
                     modules.add(alias.asname)
     return proofs, modules
 
@@ -129,7 +129,7 @@ def _proof_called(call: ast.Call, proofs: set[str], modules: set[str]) -> str | 
     ):
         parts = dotted_parts(call.func.value)
         owner = None if parts is None else [parts[0], *parts[1]]
-        if owner is not None and (owner[0] in modules or module_in_packages(".".join(owner), _HARNESS_PACKAGES)):
+        if owner is not None and (owner[0] in modules or within_packages(".".join(owner), _HARNESS_PACKAGES)):
             return call.func.attr
     return None
 

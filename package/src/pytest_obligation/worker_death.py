@@ -5,6 +5,8 @@ from pathlib import Path
 from types import FrameType
 from typing import TypeVar
 
+from pytest_obligation._internal.python_source import within_packages
+
 _HARNESS_FRAME_PREFIXES = (
     "pytest_obligation.worker_death",
     "pytest_obligation.crash_histories",
@@ -28,11 +30,6 @@ _NON_USER_FRAME_PREFIXES = (
     "unittest",
     "runpy",
 )
-
-
-def module_in_packages(module: str, prefixes: Collection[str]) -> bool:
-    """Return True when ``module`` equals or lives beneath one of ``prefixes``."""
-    return any(module == prefix or module.startswith(f"{prefix}.") for prefix in prefixes)
 
 
 def _format_frame(frame: FrameType, module: str) -> str:
@@ -60,16 +57,16 @@ def capture_call_site(
         if (
             production_packages
             and module
-            and not module_in_packages(module, _HARNESS_FRAME_PREFIXES)
-            and not module_in_packages(module, skip_prefixes)
-            and module_in_packages(module, production_packages)
+            and not within_packages(module, _HARNESS_FRAME_PREFIXES)
+            and not within_packages(module, skip_prefixes)
+            and within_packages(module, production_packages)
         ):
             return _format_frame(frame, module)
         if (
             fallback is None
             and module
-            and not module_in_packages(module, _NON_USER_FRAME_PREFIXES)
-            and not module_in_packages(module, skip_prefixes)
+            and not within_packages(module, _NON_USER_FRAME_PREFIXES)
+            and not within_packages(module, skip_prefixes)
         ):
             fallback = _format_frame(frame, module)
         frame = frame.f_back
