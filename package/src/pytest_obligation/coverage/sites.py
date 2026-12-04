@@ -25,27 +25,36 @@ match:
   DBOS's ``start_workflow``. The names are specific enough to match on their
   own, including under an import alias.
 * **task methods**: ``.delay``/``.apply_async``/``.delay_on_commit`` (Celery),
-  ``.defer`` (Procrastinate), ``.send`` (Dramatiq) or ``.enqueue`` (Django tasks)
-  on a function the project registers as a task, by decorator (``@shared_task``,
-  ``@app.task``, ``@actor``) or by assignment (``send = shared_task(_send)``).
+  ``.defer`` (Procrastinate), ``.send`` (Dramatiq), ``.enqueue`` (Django tasks)
+  or ``.start`` (``threading.Thread`` subclasses under opt-in ``in-process-async``)
+  on a function or class the project registers as a task — by decorator
+  (``@shared_task``, ``@app.task``, ``@actor``), by assignment
+  (``send = shared_task(_send)``, ``task = app.register_task(MyTask())``), or by
+  subclassing a framework task base class (``celery.Task``, ``threading.Thread``).
   Where a decorator name is shared, the kind can require the decorator's origin:
   Django's ``@task`` counts only when it comes from ``django.tasks``.
-  The receiver is resolved through imports, re-exports and local names, so
-  ``cache.delay(...)`` on an unrelated object is not a site, and
-  ``.configure(...)``/``.s(...)``/``.si(...)``/``.signature(...)``/``.set(...)``
+  The receiver is resolved through imports, re-exports, class instantiations
+  and local names, so ``cache.delay(...)`` on an unrelated object is not a site,
+  and ``.configure(...)``/``.s(...)``/``.si(...)``/``.signature(...)``/``.set(...)``
   between a task and its method are looked through.
 * **task arguments**: a call such as DBOS's ``queue.enqueue(workflow, ...)``,
   whose first argument is a registered workflow.
-* **client methods**: for a framework that takes any callable (RQ), an
-  ``enqueue`` on the framework itself or on an object it returned, directly or
-  through a name: ``django_rq.enqueue(f)``, ``queue = django_rq.get_queue();
-  queue.enqueue(f)``, ``self.queue.enqueue_in(delay, f)``. A project's own
-  ``Job.enqueue`` is not one.
+* **client methods**: for a framework that takes any callable or composes
+  messages into a runnable batch, a method on the framework itself or on an
+  object it returned, directly or through a name: ``django_rq.enqueue(f)``,
+  ``queue = django_rq.get_queue(); queue.enqueue(f)``,
+  ``dramatiq.group([...]).run()``, ``(a.message() | b.message()).run()``, and
+  (under opt-in ``in-process-async``) ``asyncio.create_task``,
+  ``asyncio.ensure_future``, ``ThreadPoolExecutor.submit``, and
+  ``threading.Thread(...).start``. A project's own ``Job.enqueue`` or
+  ``Service.run`` is not one.
 
-Known limits: a handoff made in SQL (a stored procedure that enqueues), reached
-through ``getattr`` with a computed name, made on a task class instance
-(Celery's class-based tasks), or built as a message and enqueued later
-(Dramatiq's ``group``/``pipeline``) is invisible to a static scan.
+``in-process-async`` is opt-in: importing stdlib ``asyncio``, ``threading`` or
+``concurrent.futures`` never auto-enables it; list ``sites = ["in-process-async"]``
+in configuration to scan fire-and-forget in-process handoffs.
+
+Known limits: a handoff made in SQL (a stored procedure that enqueues) or
+reached through ``getattr`` with a computed name is invisible to a static scan.
 """
 
 from collections.abc import Collection, Iterable
@@ -64,6 +73,8 @@ class SiteKind(HarnessModel):
     task_decorators: frozenset[str] = frozenset()
     #: When set, a task decorator counts only if it resolves into one of these modules.
     task_decorator_modules: frozenset[str] = frozenset()
+    #: Qualified base class names whose subclasses register as tasks of this kind.
+    task_base_classes: frozenset[str] = frozenset()
     #: Methods that hand work off when referenced on a registered task.
     task_methods: frozenset[str] = frozenset()
     #: Calls that hand work off when their first argument is a registered task.
@@ -74,9 +85,11 @@ class SiteKind(HarnessModel):
     #: Whether the queue can be a table in the caller's own database, so that a job deferred inside
     #: ``transaction.atomic()`` commits or rolls back with the caller's data: the safe pattern, not a hazard.
     can_join_transaction: bool = False
+    #: When True, importing ``packages`` never auto-enables this kind; an adopter must request it in ``sites``.
+    opt_in: bool = False
 
     def enabled_by(self, imported: str) -> bool:
-        """Whether importing the dotted name ``imported`` enables this kind."""
+        """Whether ``imported`` belongs to this kind's framework packages."""
         return within_packages(imported, self.packages)
 
 
@@ -85,7 +98,8 @@ CELERY = SiteKind(
     name="celery",
     packages=frozenset({"celery"}),
     calls=frozenset({"send_task"}),
-    task_decorators=frozenset({"shared_task", "task"}),
+    task_decorators=frozenset({"shared_task", "task", "register_task"}),
+    task_base_classes=frozenset({"celery.Task", "celery.app.task.Task"}),
     # Celery 5.4's *_on_commit variants publish after the commit: still a handoff that a death can lose.
     task_methods=frozenset({"delay", "apply_async", "delay_on_commit", "apply_async_on_commit"}),
 )
@@ -108,6 +122,7 @@ DRAMATIQ = SiteKind(
     packages=frozenset({"dramatiq", "django_dramatiq"}),
     task_decorators=frozenset({"actor"}),
     task_methods=frozenset({"send", "send_with_options"}),
+    client_methods=frozenset({"run", "enqueue"}),
 )
 RQ = SiteKind(
     name="rq",
@@ -124,9 +139,17 @@ DJANGO_TASKS = SiteKind(
     task_methods=frozenset({"enqueue", "aenqueue"}),
     can_join_transaction=True,  # the database backend writes the job row on Django's own connection
 )
+IN_PROCESS_ASYNC = SiteKind(
+    name="in-process-async",
+    packages=frozenset({"asyncio", "concurrent.futures", "threading"}),
+    task_base_classes=frozenset({"threading.Thread", "threading.Timer"}),
+    task_methods=frozenset({"start"}),
+    client_methods=frozenset({"create_task", "ensure_future", "submit", "start"}),
+    opt_in=True,
+)
 
 BUILT_IN: dict[str, SiteKind] = {
-    kind.name: kind for kind in (DJANGO, CELERY, PROCRASTINATE, DBOS, DRAMATIQ, RQ, DJANGO_TASKS)
+    kind.name: kind for kind in (DJANGO, CELERY, PROCRASTINATE, DBOS, DRAMATIQ, RQ, DJANGO_TASKS, IN_PROCESS_ASYNC)
 }
 
 #: Methods that return a configured copy of a task: ``task.configure(...).defer(...)``.
@@ -144,7 +167,9 @@ def resolve_kinds(names: Iterable[str]) -> tuple[SiteKind, ...]:
 
 def kinds_for(imported: Collection[str], configured: Collection[SiteKind] = ()) -> tuple[SiteKind, ...]:
     """The kinds a module among the ``imported`` dotted names enables, plus ``configured``, in built-in order."""
-    enabled = {kind.name for kind in BUILT_IN.values() if any(kind.enabled_by(name) for name in imported)}
+    enabled = {
+        kind.name for kind in BUILT_IN.values() if not kind.opt_in and any(kind.enabled_by(name) for name in imported)
+    }
     wanted = {kind.name for kind in configured} | enabled
     return tuple(kind for kind in BUILT_IN.values() if kind.name in wanted)
 

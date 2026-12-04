@@ -469,3 +469,148 @@ def test_a_source_root_outside_the_project_is_scanned_and_named_from_the_project
     config = write_project(project, {}, extra='source-roots = ["../upstream"]')
     (site,) = production_sites(config)["shop.orders.place"]
     assert site.path == "../upstream/shop/orders.py"
+
+
+def test_celery_class_based_tasks_count_across_subclasses_instances_and_registration(tmp_path: Path) -> None:
+    sites = _sites(
+        tmp_path,
+        {
+            "shop/base.py": """
+                from celery import Celery, Task
+
+                app = Celery("shop")
+
+                class BaseTask(Task):
+                    abstract = True
+            """,
+            "shop/tasks.py": """
+                import celery
+                from shop.base import BaseTask, app
+
+                class ChargeOrder(celery.Task):
+                    def run(self, order_id): ...
+
+                class RefundOrder(BaseTask):
+                    def run(self, order_id): ...
+
+                class PlainService:
+                    def delay(self, order_id): ...
+
+                charge_order = ChargeOrder()
+                refund_order = app.register_task(RefundOrder())
+            """,
+            "shop/orders.py": """
+                from shop.tasks import ChargeOrder, PlainService, RefundOrder, charge_order, refund_order
+
+                def place(order_id):
+                    ChargeOrder().delay(order_id)
+                    RefundOrder().s(order_id).apply_async()
+                    charge_order.delay(order_id)
+                    refund_order.apply_async((order_id,))
+                    local_task = ChargeOrder()
+                    local_task.delay_on_commit(order_id)
+                    PlainService().delay(order_id)
+
+                class Dispatcher:
+                    def __init__(self):
+                        self.task = ChargeOrder()
+
+                    def dispatch(self, order_id):
+                        self.task.delay(order_id)
+            """,
+        },
+    )
+    assert sites == {
+        "shop.orders.place": ["celery", "celery", "celery", "celery", "celery"],
+        "shop.orders.Dispatcher.dispatch": ["celery"],
+    }
+
+
+def test_dramatiq_group_pipeline_pipe_and_broker_enqueue_count_without_unrelated_run(tmp_path: Path) -> None:
+    sites = _sites(
+        tmp_path,
+        {
+            "shop/tasks.py": """
+                import dramatiq
+
+                @dramatiq.actor
+                def send_receipt(order_id): ...
+
+                @dramatiq.actor
+                def audit_order(order_id): ...
+            """,
+            "shop/orders.py": """
+                import dramatiq
+                from dramatiq import group, pipeline
+                from shop.tasks import audit_order, send_receipt
+
+                class LocalRunner:
+                    def run(self): ...
+
+                def place(order_id):
+                    group([send_receipt.message(order_id), audit_order.message(order_id)]).run()
+                    p = pipeline([send_receipt.message(order_id), audit_order.message(order_id)])
+                    p.run()
+                    (send_receipt.message(order_id) | audit_order.message(order_id)).run()
+                    chained = send_receipt.message(order_id) | audit_order.message(order_id)
+                    chained.run()
+                    dramatiq.get_broker().enqueue(send_receipt.message(order_id))
+                    LocalRunner().run()
+                    flags = 1 | 2
+                    flags.run()
+            """,
+        },
+    )
+    assert sites == {"shop.orders.place": ["dramatiq", "dramatiq", "dramatiq", "dramatiq", "dramatiq"]}
+
+
+def test_in_process_async_is_opt_in_and_finds_stdlib_background_handoffs(tmp_path: Path) -> None:
+    files = {
+        "shop/workers.py": """
+            import asyncio
+            from asyncio import ensure_future
+            from concurrent.futures import ThreadPoolExecutor
+            import threading
+
+            class BgWorker(threading.Thread):
+                def run(self): ...
+
+            class TaskService:
+                def create_task(self, title): ...
+
+            class Form:
+                def submit(self): ...
+
+            class Server:
+                def start(self): ...
+
+            async def dispatch(work, coro):
+                asyncio.create_task(coro)
+                ensure_future(coro)
+                loop = asyncio.get_running_loop()
+                loop.create_task(coro)
+                with ThreadPoolExecutor() as pool:
+                    pool.submit(work)
+                ThreadPoolExecutor().submit(work)
+                threading.Thread(target=work).start()
+                thread = threading.Thread(target=work)
+                thread.start()
+                BgWorker().start()
+                # Non-handoffs and unrelated objects must not count:
+                await asyncio.sleep(0)
+                threading.Lock().acquire()
+                TaskService().create_task("buy milk")
+                Form().submit()
+                Server().start()
+        """,
+    }
+    default_root = tmp_path / "default"
+    default_root.mkdir()
+    default_report = scan(write_project(default_root, files))
+    assert default_report.kinds == []
+    assert default_report.sites == {}
+
+    opted_in_root = tmp_path / "opted_in"
+    opted_in_root.mkdir()
+    opted_in = _sites(opted_in_root, files, sites='["in-process-async"]')
+    assert opted_in == {"shop.workers.dispatch": ["in-process-async"] * 8}
