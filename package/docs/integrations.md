@@ -112,6 +112,31 @@ also backs Due's work-table histories. Both psycopg drivers are exercised in CI.
 A connection setup failure is reported by the proof, rather than escaping as an
 unobserved thread exception.
 
+## Deterministic PostgreSQL interleaving
+
+To exercise the gap between a claim's read and write, set
+`FencedOwnership.claim_interleaver` to a SQL boundary from the first claim.
+For a worker that reads its input version before writing, set
+`SupersededSnapshot.interleave_supersede` to the corresponding boundary in that worker.
+
+```python
+from pytest_obligation.integrations.django.mvcc_probes import django_sql_interleaver
+
+pause_after_read = django_sql_interleaver(match='FROM "work_item"', when="after")
+```
+
+The scheduler runs the second operation on its own connection while the first
+is paused. The first resumes once the second finishes or PostgreSQL confirms
+the second is waiting on the first. An unmatched boundary or an expired wait
+fails the proof. Use `on_match` to select a later occurrence and `timeout` to
+set the wait budget in seconds.
+
+The generated Profile E stale-snapshot case runs the sequential history first.
+A binding that supplies an interleaver also runs the concurrent history with a
+fresh arrangement. The case uses transactional database access so both
+connections can see committed setup. A binding without an interleaver runs
+the sequential history once.
+
 ## Database visibility scopes without application models
 
 `pytest_obligation.integrations.django.transactions.transaction_in_progress()`

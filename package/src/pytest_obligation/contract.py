@@ -226,7 +226,9 @@ from pytest_obligation.profiles.eventual_convergence import (
     SNAPSHOT_PROOFS,
     ConvergentWrite,
     SupersededSnapshot,
+    assert_concurrent_supersede_does_not_write,
     assert_convergence_bindings_are_production_bound,
+    assert_superseded_snapshot_does_not_write,
 )
 from pytest_obligation.profiles.fact_derived_obligations import (
     FIXED_EFFECT_DERIVED_PROOFS,
@@ -529,7 +531,9 @@ _BINDING_PROOFS: dict[str, tuple[Callable[[Any], None], ...]] = {
     "acknowledged_effects": (assert_acknowledgement_bindings_are_production_bound, *ACKNOWLEDGED_EFFECT_PROOFS),
     "retention": RETENTION_PROOFS,
     "convergence": (assert_convergence_bindings_are_production_bound, *CONVERGENT_WRITE_PROOFS),
-    "snapshot": SNAPSHOT_PROOFS,
+    # The factory reveals the optional schedule at execution time. Both stale-input
+    # histories belong to the same generated case, each with a fresh arrangement.
+    "snapshot": tuple(proof for proof in SNAPSHOT_PROOFS if proof is not assert_concurrent_supersede_does_not_write),
     "in_flight": (),  # Scenario owns generated histories, not a flat assertion tuple.
     "evidence_confluence": (),
     "eligibility": ELIGIBILITY_PROOFS,
@@ -564,6 +568,8 @@ _TRANSACTIONAL_PROOFS = frozenset(
         # a competing recovery tick. A test-wrapping transaction leaves the
         # setup uncommitted, and the worker's connection cannot observe it.
         "assert_in_flight_work_is_not_duplicated",
+        # Concurrent snapshot supersession interleaves two real database connections.
+        "assert_superseded_snapshot_does_not_write",
     }
 )
 
@@ -1268,6 +1274,13 @@ def _proof_runner(factory: Callable[[], Any], proof: Callable[[Any], None]) -> C
             if isinstance(binding, ReplaySafeEffect):
                 binding.require_expected_outcome()
             proof(binding)
+            run_concurrent = (
+                proof is assert_superseded_snapshot_does_not_write and binding.interleave_supersede is not None
+            )
+        if run_concurrent:
+            with _entered(factory) as fresh:
+                assert fresh.interleave_supersede is not None, "snapshot factory lost its interleaver between histories"
+                assert_concurrent_supersede_does_not_write(fresh)
 
     return run
 

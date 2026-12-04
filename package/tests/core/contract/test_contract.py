@@ -290,16 +290,22 @@ def test_the_default_host_gives_generated_cases_no_database_marks() -> None:
 
 
 def test_cross_connection_proofs_run_transactionally(marking_host: Host) -> None:
-    """Claims A and B ask the host for real commits for their concurrency proofs, and only for those."""
+    """Claims A, B, and E ask the host for real commits for their concurrency proofs, and only for those."""
     contract = _contract(
-        profiles=dispositions(F=Claim(), A=Claim(), B=Claim()),
+        profiles=dispositions(F=Claim(), A=Claim(), B=Claim(), E=Claim()),
         sweep=annotated_never_built,
         ownership=annotated_never_built,
+        snapshot=annotated_never_built,
     )
     params = _params_by_id(contract_cases(contract))
-    for name in ("A-assert_in_flight_work_is_not_duplicated", "B-assert_claim_is_exclusive_across_connections"):
+    for name in (
+        "A-assert_in_flight_work_is_not_duplicated",
+        "B-assert_claim_is_exclusive_across_connections",
+        "E-assert_superseded_snapshot_does_not_write",
+    ):
         assert _database_mark(params[name]).kwargs == {"transaction": True}, name
     assert _database_mark(params["B-assert_claim_is_exclusive"]).kwargs == {"transaction": False}
+    assert _database_mark(params["E-assert_current_snapshot_writes"]).kwargs == {"transaction": False}
 
 
 def test_autocommit_contract_marks_runtime_and_composition_proofs_transactionally(marking_host: Host) -> None:
@@ -1595,3 +1601,30 @@ def test_generated_handoff_proof_rejects_missing_outcome_even_with_a_known_gap(l
     case = _params_by_id(contract_cases(contract))["handoff-retryable failure-assert_crash_at_every_commit_converges"]
     with pytest.raises(ValueError, match="declare expected independently"):
         case.values[0].run()
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_generated_stale_snapshot_case_runs_only_configured_histories(concurrent: bool) -> None:
+    arrangements = []
+    calls = []
+
+    def schedule(first, second):
+        calls.append("race")
+        after_supersede = second()
+        return first(), after_supersede
+
+    def factory():
+        # ARRANGE — build a fresh in-memory worker for each scheduled history.
+        # REAL PRODUCTION — the reference snapshot binding supplies both operations.
+        # EXTERNAL SEAM — the test scheduler records each requested race.
+        # OBSERVE — count factory entries and scheduler calls through the generated case.
+        binding = snapshot_binding()
+        arrangements.append(binding)
+        return binding.model_copy(update={"interleave_supersede": schedule}) if concurrent else binding
+
+    contract = _contract(profiles=dispositions(F=Claim(), E=Claim()), snapshot=factory)
+    params = _params_by_id(contract_cases(contract))
+    assert "E-assert_concurrent_supersede_does_not_write" not in params
+    params["E-assert_superseded_snapshot_does_not_write"].values[0].run()
+    assert len(arrangements) == (2 if concurrent else 1)
+    assert calls == (["race"] if concurrent else [])
