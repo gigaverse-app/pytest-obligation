@@ -55,12 +55,35 @@ class _Registrations:
         return self._decorator(value.func, kind)
 
 
+def _assignment_target_and_value(node: ast.stmt) -> tuple[str, ast.expr] | None:
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        return node.targets[0].id, node.value
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+        return node.target.id, node.value
+    return None
+
+
 def _task_index(project: Project, kinds: tuple[SiteKind, ...]) -> dict[str, set[str]]:
-    """Kind name -> qualified names of the project functions its decorators or registrations make tasks."""
+    """Kind name -> qualified names of the project functions, task classes and instances that register as tasks."""
     index: dict[str, set[str]] = defaultdict(set)
+    classes: list[tuple[str, tuple[str, ...]]] = []
+    call_assignments: list[tuple[str, str]] = []
     for module in project.reachable:
         registrations = _Registrations(module, project)
         for node in project.tree(module).body:
+            if isinstance(node, ast.ClassDef):
+                bases = tuple(
+                    resolved
+                    for base in node.bases
+                    if (resolved := project.resolve(base, module, registrations.imported, registrations.defined))
+                    is not None
+                )
+                classes.append((f"{module.name}.{node.name}", bases))
+            assigned = _assignment_target_and_value(node)
+            if assigned is not None and isinstance(assigned[1], ast.Call):
+                callee = project.resolve(assigned[1].func, module, registrations.imported, registrations.defined)
+                if callee is not None:
+                    call_assignments.append((f"{module.name}.{assigned[0]}", callee))
             for kind in kinds:
                 if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and registrations.decorated(node, kind):
                     index[kind.name].add(f"{module.name}.{node.name}")
@@ -70,13 +93,22 @@ def _task_index(project: Project, kinds: tuple[SiteKind, ...]) -> dict[str, set[
                             member, kind
                         ):
                             index[kind.name].add(f"{module.name}.{node.name}.{member.name}")
-                elif (
-                    isinstance(node, ast.Assign)
-                    and len(node.targets) == 1
-                    and isinstance(node.targets[0], ast.Name)
-                    and registrations.registered(node.value, kind)
-                ):
-                    index[kind.name].add(f"{module.name}.{node.targets[0].id}")
+                elif assigned is not None and registrations.registered(assigned[1], kind):
+                    index[kind.name].add(f"{module.name}.{assigned[0]}")
+    for kind in kinds:
+        if kind.task_base_classes:
+            known = set(kind.task_base_classes)
+            changed = True
+            while changed:
+                changed = False
+                for class_name, bases in classes:
+                    if class_name not in index[kind.name] and any(base in known for base in bases):
+                        index[kind.name].add(class_name)
+                        known.add(class_name)
+                        changed = True
+        for assigned_name, callee in call_assignments:
+            if callee in index[kind.name]:
+                index[kind.name].add(assigned_name)
     return index
 
 
@@ -130,14 +162,17 @@ class _Sites(ast.NodeVisitor):
         self.defined = defined_names(tree)
         self.bridges = {project.canonical(name) for name in self.config.bridges}
         top = _Scope(MODULE_LEVEL, function=False)
-        #: ``self.<attribute>`` names bound to a handoff reference, or to a framework object, anywhere in the module.
+        #: ``self.<attribute>`` names bound to a handoff reference, framework object, or task anywhere in the module.
         self.self_handoffs: dict[str, str] = {}
         self.self_clients: dict[str, str] = {}
+        self.self_names: dict[str, str] = {}
         if seed is not None:
             top.handoffs.update(seed.scopes[0].handoffs)
             top.clients.update(seed.scopes[0].clients)
+            top.names.update(seed.scopes[0].names)
             self.self_handoffs.update(seed.self_handoffs)
             self.self_clients.update(seed.self_clients)
+            self.self_names.update(seed.self_names)
         self.scopes: list[_Scope] = [top]
         #: Depth of ``atomic`` blocks around the node being visited, in the current function.
         self.atomic_depth = 0
@@ -158,10 +193,27 @@ class _Sites(ast.NodeVisitor):
                 return None, scope.names[name]
         return None, None
 
+    def _is_registered_task(self, qualified: str | None) -> bool:
+        return qualified is not None and any(qualified in names for names in self.tasks.values())
+
+    def _message_kind(self, expression: ast.expr) -> str | None:
+        if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.BitOr):
+            return self._message_kind(expression.left) or self._message_kind(expression.right)
+        if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Attribute):
+            attr = expression.func.attr
+            for kind in self.kinds:
+                if attr in kind.message_methods and self._task(expression.func.value) in self.tasks.get(
+                    kind.name, set()
+                ):
+                    return kind.name
+        return None
+
     def _client(self, expression: ast.expr) -> str | None:
         """The kind whose framework object an expression is: the framework, an object it returned, or a name for one."""
         if isinstance(expression, ast.Call):
             return self._client(expression.func)
+        if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.BitOr):
+            return self._message_kind(expression)
         if isinstance(expression, ast.Name):
             for scope in reversed(self.scopes):
                 if expression.id in scope.clients:
@@ -176,10 +228,14 @@ class _Sites(ast.NodeVisitor):
             return self.self_clients[expression.attr]
         qualified = self._resolve(expression)
         if qualified is None:
+            if isinstance(expression, ast.Attribute) and isinstance(expression.value, ast.Call):
+                return self._client(expression.value)
             return None
         return next((kind.name for kind in self.kinds if kind.client_methods and kind.enabled_by(qualified)), None)
 
     def _resolve(self, expression: ast.expr) -> str | None:
+        if isinstance(expression, ast.Attribute) and _is_self(expression.value) and expression.attr in self.self_names:
+            return self.self_names[expression.attr]
         dotted = dotted_parts(expression)
         if dotted is None:
             return None
@@ -192,12 +248,12 @@ class _Sites(ast.NodeVisitor):
         return None if qualified is None else self.project.canonical(qualified)
 
     def _task(self, expression: ast.expr) -> str | None:
-        while (
-            isinstance(expression, ast.Call)
-            and isinstance(expression.func, ast.Attribute)
-            and expression.func.attr in TASK_CONFIGURATORS
-        ):
-            expression = expression.func.value
+        while isinstance(expression, ast.Call):
+            if isinstance(expression.func, ast.Attribute) and expression.func.attr in TASK_CONFIGURATORS:
+                expression = expression.func.value
+                continue
+            callee = self._resolve(expression.func)
+            return callee if self._is_registered_task(callee) else None
         return self._resolve(expression)
 
     def kind_of(self, expression: ast.expr) -> str | None:
@@ -287,6 +343,8 @@ class _Sites(ast.NodeVisitor):
     def _with(self, node: ast.With | ast.AsyncWith) -> None:
         entered = sum(self._is_atomic(item.context_expr) for item in node.items)
         for item in node.items:
+            if item.optional_vars is not None:
+                self._bind(item.optional_vars, item.context_expr)
             self.visit(item)  # the context expressions run before the block is entered
         self.atomic_depth += entered
         for statement in node.body:
@@ -337,37 +395,56 @@ class _Sites(ast.NodeVisitor):
             self.visit(statement)
         self.scopes.pop()
 
+    def _clear_local_binding(self, target: ast.expr) -> None:
+        if isinstance(target, ast.Name):
+            scope = self.scopes[-1]
+            scope.clients.pop(target.id, None)
+            scope.handoffs.pop(target.id, None)
+            scope.names.pop(target.id, None)
+
+    def _bind_target(self, target: ast.expr, scoped: dict[str, str], on_self: dict[str, str], value: str) -> bool:
+        self._clear_local_binding(target)
+        if isinstance(target, ast.Name):
+            scoped[target.id] = value
+            return True
+        if isinstance(target, ast.Attribute) and _is_self(target.value):
+            on_self[target.attr] = value
+            return True
+        return False
+
     def _bind(self, target: ast.expr, value: ast.expr | None) -> bool:
         """
         Record ``target = value`` as an alias; True when the value needs no visit of its own.
 
         A handoff reference bound to a name is not itself a site (each use is); a
         framework object bound to a name (``queue = django_rq.get_queue()``) makes
-        that name's handoff methods sites; a resolvable name is followed.
+        that name's handoff methods sites; a resolvable name or task instance is followed.
         """
         if value is None:
             return False
-        client = self._client(value) if isinstance(value, ast.Call | ast.Name | ast.Attribute) else None
+        scope = self.scopes[-1]
+        client = self._client(value) if isinstance(value, ast.Call | ast.Name | ast.Attribute | ast.BinOp) else None
         if client is not None:
-            if isinstance(target, ast.Name):
-                self.scopes[-1].clients[target.id] = client
-            elif isinstance(target, ast.Attribute) and _is_self(target.value):
-                self.self_clients[target.attr] = client
+            self._bind_target(target, scope.clients, self.self_clients, client)
+            return False
+        if isinstance(value, ast.Call):
+            task = self._task(value)
+            if task is not None and self._is_registered_task(task):
+                self._bind_target(target, scope.names, self.self_names, task)
+            else:
+                self._clear_local_binding(target)
             return False
         if not isinstance(value, ast.Name | ast.Attribute):
+            self._clear_local_binding(target)
             return False
         kind = self.kind_of(value)
         if kind is not None:
-            if isinstance(target, ast.Name):
-                self.scopes[-1].handoffs[target.id] = kind
-                return True
-            if isinstance(target, ast.Attribute) and _is_self(target.value):
-                self.self_handoffs[target.attr] = kind
-                return True
-            return False
+            return self._bind_target(target, scope.handoffs, self.self_handoffs, kind)
         resolved = self._resolve(value)
-        if resolved is not None and isinstance(target, ast.Name):
-            self.scopes[-1].names[target.id] = resolved
+        if resolved is not None:
+            self._bind_target(target, scope.names, self.self_names, resolved)
+        else:
+            self._clear_local_binding(target)
         return False
 
     def visit_Import(self, node: ast.Import | ast.ImportFrom) -> None:
