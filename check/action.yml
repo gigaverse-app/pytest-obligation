@@ -20,7 +20,7 @@ inputs:
   version:
     description: >-
       pytest-obligation version to run. Default: the version pinned in the project's
-      uv.lock, else the latest release.
+      uv.lock, else the latest 1.x release.
     default: ""
   package:
     description: Package spec or path to install instead of the release (for testing the action itself).
@@ -59,7 +59,11 @@ runs:
         PY
         )
         fi
-        echo "spec=pytest-obligation${VERSION:+==$VERSION}" >> "$GITHUB_OUTPUT"
+        if [[ -n "$VERSION" ]]; then
+          echo "spec=pytest-obligation==$VERSION" >> "$GITHUB_OUTPUT"
+        else
+          echo "spec=pytest-obligation>=1,<2" >> "$GITHUB_OUTPUT"
+        fi
     - name: Fetch the base commit
       if: inputs.base-ref != ''
       shell: bash

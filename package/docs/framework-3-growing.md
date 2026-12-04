@@ -35,7 +35,7 @@ cases, and can also *search* for more with
 library:
 
 ```bash
-uv add --dev 'pytest-obligation[exploration]'
+uv add --dev 'pytest-obligation[exploration]>=1,<2'
 uv run pytest -m due_work --due-work-explore=smoke
 uv run pytest -m due_work --due-work-explore=deep
 ```
