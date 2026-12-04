@@ -123,9 +123,9 @@ Install the Python test library **in the application you want to test** (Python
 integration you use:
 
 ```bash
-pip install pytest-obligation
-uv add --dev pytest-obligation
-poetry add --group dev pytest-obligation
+pip install "pytest-obligation>=1,<2"
+uv add --dev "pytest-obligation>=1,<2"
+poetry add --group dev "pytest-obligation>=1,<2"
 ```
 
 Optional integrations:
@@ -142,7 +142,7 @@ accepted requests, permanently consumed keys, rejection and delayed meter eviden
 [![Kafka aiokafka integration](https://img.shields.io/badge/integration-Kafka%20%28aiokafka%29-231F20?logo=apachekafka&logoColor=white)](package/docs/aiokafka.md)
 [![Hypothesis optional exploration](https://img.shields.io/badge/optional%20exploration-Hypothesis-6B4C9A)](package/docs/interleavings.md#optional-search)
 
-For example, use `"pytest-obligation[django]"` with any of the commands above
+For example, use `"pytest-obligation[django]>=1,<2"` with any of the commands above
 for the Django/PostgreSQL integration. Other extras include `[celery]`, `[rq]`,
 `[mongodb]`, `[prefect]`, and `[aiokafka]`; [see integration scope](package/docs/integrations.md).
 The current source has A–J profiles. Check the adoption guide matching your
@@ -191,7 +191,7 @@ Open your application in Claude Code or Codex and ask:
 | Edit the library inside an adopter checkout | [Package ownership and subtree development](package/docs/development.md) |
 | Contribute a proof or integration | [Architecture](package/docs/architecture.md), [contributor workflow](CONTRIBUTING.md), [CI selection and costs](docs/ci.md) |
 
-Alpha; the public API may change before 1.0. [Architecture](package/docs/architecture.md) ·
+[Architecture](package/docs/architecture.md) ·
 [Contributing](CONTRIBUTING.md) · [Apache-2.0 license](package/LICENSE)
 
 ---

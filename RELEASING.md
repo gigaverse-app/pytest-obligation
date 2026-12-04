@@ -5,8 +5,7 @@
 Normal feature and fix PRs run the complete `CI` workflow, including the OSS
 application/demo suites. After a successful CI run on the current `main` head,
 Release Please opens or updates one release PR with the accumulated version and
-changelog. Leave that PR open while alpha development continues; ordinary merges
-**do not publish a version**.
+changelog. Leave that PR open until you are ready to publish.
 
 The release PR runs the same normal CI. Merging it authorizes publication:
 
