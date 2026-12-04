@@ -504,3 +504,54 @@ def recover_after_death(attempt: int) -> None:
     """A restart's recovery for one attempt: finish running work, notifying as normal operation does."""
     if LEDGER.get(attempt)["status"] == RUNNING:
         complete_notifying(attempt)
+
+
+# --- Crash-during-recovery references: a recovery pass killed mid-flight --------------------------
+
+CLAIMED = "claimed"
+
+
+def request_outbox_work(attempt: int) -> None:
+    """Commit work into the database for recovery to dispatch, with no external call in the transition."""
+    LEDGER.update(attempt, status=REQUESTED)
+
+
+def recover_split_strands_claimed() -> None:
+    """Two-commit recovery that claims a row in commit 1 and forgets to reclaim claimed rows."""
+    for attempt in LEDGER.select(status=REQUESTED):
+        LEDGER.update(attempt, status=CLAIMED)
+        LEDGER.update(attempt, status=RUNNING)
+
+
+def recover_split_reclaims_claimed() -> None:
+    """Two-commit recovery that claims a row in commit 1 and reclaims stranded rows on retry."""
+    for attempt in (*LEDGER.select(status=CLAIMED), *LEDGER.select(status=REQUESTED)):
+        if LEDGER.get(attempt)["status"] == REQUESTED:
+            LEDGER.update(attempt, status=CLAIMED)
+        LEDGER.update(attempt, status=RUNNING)
+
+
+def recover_outbox_notifying() -> None:
+    """Recovery that sends an unkeyed external call before marking the outbox row complete."""
+    for attempt in LEDGER.select(status=REQUESTED):
+        RECIPIENT.notify(attempt)
+        LEDGER.update(attempt, status=COMPLETE)
+
+
+def recover_outbox_notifying_once() -> None:
+    """Recovery that sends a keyed external call before marking the outbox row complete."""
+    for attempt in LEDGER.select(status=REQUESTED):
+        RECIPIENT.notify_once(attempt)
+        LEDGER.update(attempt, status=COMPLETE)
+
+
+SPLIT_STRANDING_RECOVERY_DELIVERY = CallableDelivery(
+    name="split stranding recovery", recover=recover_split_strands_claimed
+)
+SPLIT_RECLAIMING_RECOVERY_DELIVERY = CallableDelivery(
+    name="split reclaiming recovery", recover=recover_split_reclaims_claimed
+)
+OUTBOX_NOTIFYING_DELIVERY = CallableDelivery(name="outbox notifying recovery", recover=recover_outbox_notifying)
+OUTBOX_NOTIFYING_ONCE_DELIVERY = CallableDelivery(
+    name="outbox keyed notifying recovery", recover=recover_outbox_notifying_once
+)
