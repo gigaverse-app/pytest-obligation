@@ -42,12 +42,20 @@ from pytest_obligation.host import ConnectionCleanup, Host, PublicationBreaker, 
 from pytest_obligation.integrations.clocks import time_machine_clock
 
 
-def _database_marks(transactional: bool, *, serialized_rollback: bool = False) -> list[Any]:
+def _database_marks(
+    transactional: bool,
+    *,
+    serialized_rollback: bool = False,
+    databases: tuple[str, ...] | None = None,
+) -> list[Any]:
     import pytest
 
+    kwargs: dict[str, Any] = {"transaction": transactional}
     if transactional and serialized_rollback:
-        return [pytest.mark.django_db(transaction=True, serialized_rollback=True)]
-    return [pytest.mark.django_db(transaction=transactional)]
+        kwargs["serialized_rollback"] = True
+    if databases is not None:
+        kwargs["databases"] = list(databases)
+    return [pytest.mark.django_db(**kwargs)]
 
 
 def _in_transaction() -> bool:
@@ -106,6 +114,8 @@ def django_host(
     production_packages: Collection[str],
     *,
     replica_aliases: Collection[str] | Callable[[], Collection[str]] | None = None,
+    database_aliases: Collection[str] | None = None,
+    strict_commit_visibility: bool = False,
     ambient_context: Callable[[], object] | None = None,
     publication_recorder: Callable[[], AbstractContextManager[list[str]]] | None = None,
     publication_breaker: PublicationBreaker | None = None,
@@ -118,6 +128,11 @@ def django_host(
 ) -> Host:
     """
     A host for a Django project whose own code lives in ``production_packages``.
+
+    ``database_aliases`` names the PostgreSQL aliases ``django_worker_killer``
+    watches (defaults to all configured non-mirrored PostgreSQL aliases). Set
+    ``strict_commit_visibility=True`` to fail when a transition commits on an
+    unwatched alias or from a background thread.
 
     Bulk proof setup preserves each factory's transaction boundaries by default.
     Pass ``seeding_scope=transaction.atomic`` only for factories that allow batching
@@ -135,6 +150,13 @@ def django_host(
     from pytest_obligation.integrations.django.retry_budget import assert_selection_has_no_retry_budget
     from pytest_obligation.integrations.django.selection import DjangoSelectionInspector
     from pytest_obligation.integrations.django.selection_cases import selection_completeness_cases
+    from pytest_obligation.models import ObligationContractDesignError
+
+    resolved_aliases: tuple[str, ...] | None = None
+    if database_aliases is not None:
+        resolved_aliases = tuple(dict.fromkeys(database_aliases))
+        if not resolved_aliases:
+            raise ObligationContractDesignError("django_host database_aliases needs at least one database alias")
 
     sweep_proofs: tuple[Callable[[Any], None], ...] = ()
     if lifecycle_proofs:
@@ -146,11 +168,24 @@ def django_host(
 
         # Supplying tenant context must enroll its proof, not silently lose it during migration.
         sweep_proofs += AMBIENT_CONTEXT_PROOFS
+    worker_killer = (
+        functools.partial(
+            django_worker_killer,
+            aliases=resolved_aliases,
+            fail_on_unobserved=strict_commit_visibility,
+        )
+        if resolved_aliases is not None or strict_commit_visibility
+        else django_worker_killer
+    )
     return Host(
         production_packages=frozenset(production_packages),
-        database_marks=functools.partial(_database_marks, serialized_rollback=serialized_rollback),
+        database_marks=functools.partial(
+            _database_marks,
+            serialized_rollback=serialized_rollback,
+            databases=resolved_aliases,
+        ),
         in_transaction=_in_transaction,
-        worker_killer=django_worker_killer,
+        worker_killer=worker_killer,
         callback_breaker=django_callback_breaker,
         connection_scope=_connection_scope,
         selection_inspectors=(DjangoSelectionInspector(replica_aliases=replica_aliases),),

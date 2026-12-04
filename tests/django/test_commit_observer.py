@@ -467,6 +467,110 @@ def test_replacing_a_previously_read_table_with_a_writing_view_keeps_the_crash_p
             cursor.execute("DROP TABLE IF EXISTS observer_original, observer_relation")
 
 
+@pytest.mark.django_db(transaction=True, databases="__all__")
+def test_multi_alias_worker_killer_counts_commits_and_fences_all_watched_aliases() -> None:
+    from django.db import connections
+
+    pk = _running()
+    replica_callbacks: list[str] = []
+
+    with django_worker_killer(None, aliases=("default", "replica")) as worker:
+        assert worker.aliases == ("default", "replica")
+        ref.LifecycleAttempt.objects.using("default").filter(pk=pk).update(status=Status.RETRYABLE_FAILED)
+        with transaction.atomic(using="replica"):
+            ref.LifecycleAttempt.objects.using("replica").filter(pk=pk).update(status=Status.COMPLETE)
+    assert worker.commits == 2
+    assert worker.unobserved_commits == []
+    assert _status(pk) == Status.COMPLETE
+
+    # Dying after commit 1 on default must fence writes on replica and clear replica's on_commit hooks.
+    ref.LifecycleAttempt.objects.filter(pk=pk).update(status=Status.RUNNING)
+    with pytest.raises(WorkerDied), django_worker_killer(1, aliases=("default", "replica")) as killed:
+        with transaction.atomic(using="replica"):
+            transaction.on_commit(lambda: replica_callbacks.append("ran"), using="replica")
+            ref.LifecycleAttempt.objects.using("default").filter(pk=pk).update(status=Status.RETRYABLE_FAILED)
+            ref.LifecycleAttempt.objects.using("replica").filter(pk=pk).update(status=Status.COMPLETE)
+    assert killed.dead
+    assert killed.commits == 1
+    assert replica_callbacks == []
+    assert connections["default"].connection is None
+    assert connections["replica"].connection is None
+    assert _status(pk) == Status.RETRYABLE_FAILED
+
+
+@pytest.mark.django_db(transaction=True, databases="__all__")
+def test_unobserved_commits_on_unwatched_alias_and_background_thread_are_detected() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import connections
+
+    from pytest_obligation.models import ObligationContractDesignError
+
+    pk = _running()
+
+    # Rolled-back write on an unwatched alias is not a commit and produces no false positive.
+    with django_worker_killer(None, fail_on_unobserved=True) as clean_worker:
+        with transaction.atomic(using="replica"):
+            ref.LifecycleAttempt.objects.using("replica").filter(pk=pk).update(status=Status.COMPLETE)
+            transaction.set_rollback(True, using="replica")
+    assert clean_worker.unobserved_commits == []
+    assert _status(pk) == Status.RUNNING
+
+    # Committed write on an unwatched alias is recorded and rejected under fail_on_unobserved=True.
+    with django_worker_killer(None) as alias_worker:
+        ref.LifecycleAttempt.objects.using("replica").filter(pk=pk).update(status=Status.COMPLETE)
+    assert len(alias_worker.unobserved_commits) == 1
+    assert alias_worker.unobserved_commits[0].alias == "replica"
+
+    with pytest.raises(AssertionError, match=r"unobserved database commits.*replica.*database_aliases"):
+        with django_worker_killer(None, fail_on_unobserved=True):
+            with transaction.atomic(using="replica"):
+                ref.LifecycleAttempt.objects.using("replica").filter(pk=pk).update(status=Status.RUNNING)
+
+    # Committed write on a background thread is recorded and rejected under fail_on_unobserved=True.
+    def write_in_thread() -> None:
+        try:
+            ref.LifecycleAttempt.objects.filter(pk=pk).update(status=Status.COMPLETE)
+        finally:
+            connections.close_all()
+
+    with pytest.raises(AssertionError, match=r"unobserved database commits.*default"):
+        with ThreadPoolExecutor(1) as pool, django_worker_killer(None, fail_on_unobserved=True):
+            pool.submit(write_in_thread).result(timeout=10)
+
+    # Design errors for invalid aliases.
+    from pytest_obligation.integrations.django import django_host
+
+    with pytest.raises(ObligationContractDesignError, match="at least one database alias"):
+        django_host(production_packages={"myapp"}, database_aliases=())
+    with pytest.raises(ObligationContractDesignError, match="at least one database alias"):
+        with django_worker_killer(None, aliases=()):
+            pass
+    with pytest.raises(ObligationContractDesignError, match="unconfigured database aliases"):
+        with django_worker_killer(None, aliases=("missing_alias",)):
+            pass
+
+
+def test_unobserved_statement_detail_handles_non_postgresql_cursors() -> None:
+    from types import SimpleNamespace
+
+    from pytest_obligation.integrations.django.commits import _unobserved_statement_detail
+
+    # Non-PostgreSQL cursors (such as sqlite3) do not expose psycopg's .info or .statusmessage.
+    sqlite_autocommit: Any = SimpleNamespace(
+        db=SimpleNamespace(vendor="sqlite", get_autocommit=lambda: True),
+        rowcount=1,
+    )
+    assert _unobserved_statement_detail(sqlite_autocommit, "INSERT INTO items VALUES (1)") == "INSERT ?"
+    assert _unobserved_statement_detail(sqlite_autocommit, "SELECT 1") is None
+
+    sqlite_in_tx: Any = SimpleNamespace(
+        db=SimpleNamespace(vendor="sqlite", get_autocommit=lambda: False),
+        rowcount=1,
+    )
+    assert _unobserved_statement_detail(sqlite_in_tx, "INSERT INTO items VALUES (1)") is None
+
+
 def test_django_worker_killer_records_sql_and_call_site_provenance() -> None:
     pk = _running()
     table = ref.LifecycleAttempt._meta.db_table

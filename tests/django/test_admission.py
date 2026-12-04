@@ -61,3 +61,32 @@ def test_atomic_and_nested_admission_pass(
 def test_independent_commits_cannot_pass(command: Callable[[int], None]) -> None:
     with pytest.raises(AssertionError, match="leaked"):
         assert_interrupted_admission_rolls_back(admission(command))
+
+
+@pytest.mark.django_db(transaction=True, databases="__all__")
+def test_interrupt_after_statement_observes_named_secondary_alias() -> None:
+    from django.db import transaction
+
+    from pytest_obligation.models import ObligationContractDesignError
+
+    table = ref.LifecycleAttempt._meta.db_table
+    checkpoints: list[int] = []
+
+    with pytest.raises(AdmissionInterrupted):
+        with interrupt_after_statement(
+            lambda sql: sql.startswith(f'INSERT INTO "{table}"'),
+            lambda: checkpoints.append(ref.LifecycleAttempt.objects.using("replica").count()),
+            aliases=("default", "replica"),
+        ):
+            with transaction.atomic(using="replica"):
+                ref.LifecycleAttempt.objects.using("replica").create(status=ref.Status.REQUESTED)
+
+    assert checkpoints == [1]
+    assert ref.LifecycleAttempt.objects.count() == 0
+
+    with pytest.raises(ObligationContractDesignError, match="at least one database alias"):
+        with interrupt_after_statement(lambda _sql: False, lambda: None, aliases=()):
+            pass
+    with pytest.raises(ObligationContractDesignError, match="unconfigured database aliases"):
+        with interrupt_after_statement(lambda _sql: False, lambda: None, aliases=("missing_alias",)):
+            pass
