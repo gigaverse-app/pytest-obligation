@@ -431,8 +431,34 @@ def _tick_publishing(task: str) -> Callable[[], int]:
     return tick
 
 
+def _reconcile_with_claim(pk: int, *, reclaim_expired: bool) -> None:
+    """Two-commit recovery: claim the requested attempt in commit 1, advance it to running in commit 2."""
+    now = timezone.now()
+    claimable = LifecycleAttempt.objects.filter(pk=pk, status=Status.REQUESTED)
+    claimable = (
+        claimable.exclude(reconciliation_claimed_at__gt=now - ReferenceLease.duration)
+        if reclaim_expired
+        else claimable.filter(reconciliation_claimed_at__isnull=True)
+    )
+    if not claimable.update(reconciliation_claimed_at=now):
+        return
+    LifecycleAttempt.objects.filter(pk=pk, status=Status.REQUESTED).update(status=Status.RUNNING)
+
+
+def reconcile_attempt_with_stranding_claim(pk: int) -> None:
+    """Claims a requested attempt permanently in commit 1; dying before commit 2 strands it forever."""
+    _reconcile_with_claim(pk, reclaim_expired=False)
+
+
+def reconcile_attempt_with_reclaiming_claim(pk: int) -> None:
+    """Claims a requested attempt with lease expiry in commit 1; dying before commit 2 is reclaimed."""
+    _reconcile_with_claim(pk, reclaim_expired=True)
+
+
 _WORKERS.update(
     reconcile=reconcile_attempt,
+    reconcile_stranding=reconcile_attempt_with_stranding_claim,
+    reconcile_reclaiming=reconcile_attempt_with_reclaiming_claim,
     notify=complete_attempt_notifying,
     notify_once=complete_attempt_notifying_once,
 )
@@ -442,6 +468,18 @@ NOTIFYING_DELIVERY = CallableDelivery(
 )
 NOTIFYING_ONCE_DELIVERY = CallableDelivery(
     name="reference keyed notifications", recover=_recover_with(_tick_publishing("notify_once")), deliver=drain_outbox
+)
+SPLIT_STRANDING_RECOVERY_DELIVERY = CallableDelivery(
+    name="reference split stranding recovery",
+    recover=_recover_with(_tick_publishing("reconcile_stranding")),
+    deliver=drain_outbox,
+    lose=OUTBOX.clear,
+)
+SPLIT_RECLAIMING_RECOVERY_DELIVERY = CallableDelivery(
+    name="reference split reclaiming recovery",
+    recover=_recover_with(_tick_publishing("reconcile_reclaiming")),
+    deliver=drain_outbox,
+    lose=OUTBOX.clear,
 )
 
 
