@@ -16,10 +16,10 @@ preserves `due_work_harness.DueWorkContract` and existing pytest options.
 Install in the Python environment that runs your application's tests:
 
 ```bash
-pip install pytest-obligation
+pip install "pytest-obligation>=1,<2"
 # Or choose your project's package manager:
-uv add --dev pytest-obligation
-poetry add --group dev pytest-obligation
+uv add --dev "pytest-obligation>=1,<2"
+poetry add --group dev "pytest-obligation>=1,<2"
 ```
 
 Pytest automatically loads installed plugins registered in the `pytest11`

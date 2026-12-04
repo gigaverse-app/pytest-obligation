@@ -20,7 +20,7 @@ keywords = [
     "postgresql", "mongodb", "kafka", "prefect", "rq", "redis",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Framework :: Pytest",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
