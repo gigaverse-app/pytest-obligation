@@ -43,31 +43,27 @@ Every item keeps the package's core rule: **a green result must never hide a rea
 
 ---
 
-## Track 2: Speed & CI Critical Path (Target: ~8m → ~2–3m)
+## Track 2: Speed & CI Critical Path (8m 40s → 4m 00s in `#246`, Target: ~2m)
 
-Measured baseline from CI run `47103508806` (post-#242):
-- `redis` lane: **8m 09s** (CI critical path — `TestCeleryWorkerContract` 86s, `TestWorkerSetup` 76s, `check_celery_regressions.py` 2m 18s, `examples/rq_tutorial` 72s)
-- `saleor` lane: **4m 34s** (single-worker; two single tests take 34s each)
-- `demos` lane: **4m 09s**
+Measured progression across full CI runs:
+- Pre-`#246` baseline (`1e88901`, run `47103508806`): **~8m 40s** (`redis` 8m 09s, `saleor` 4m 34s, `demos` 4m 09s)
+- Post-`#246` (`b62affd`): **4m 00s** (`saleor` 3m 24s, `redis` 3m 06s, `demos` 2m 10s, `redis-controls` 2m 05s, `demos-wagtail` 1m 56s)
 
-### 2.1 Cut Celery `worker_history` and Redis lane wall-clock time
-- **Bottleneck**: [`worker_history`](../package/src/pytest_obligation/integrations/celery_worker.py) spawns two full `celery worker` subprocesses per history (`run` + `recover`), each sleeping `IDLE_FOR=1.0s` + `quiet=1.0s` and waiting for warm `SIGTERM` shutdown — 14 worker cold-starts and ~28s of fixed sleeps per test. `examples/rq_tutorial` runs serially without xdist.
+### 2.1 Cut remaining Celery `worker_history` latency
+- **Shipped in `#246`**: Fast RQ pubsub teardown on `WorkerDied` (`examples/rq_tutorial` 74s → 18s), cached Redis `COMMAND` write metadata per pool, parallel `check_celery_regressions.py` worktrees (137s → 75s), `worker_ready` signaling and single-connection idle checks in [`celery_worker.py`](../package/src/pytest_obligation/integrations/celery_worker.py), and 32-database xdist parallelism (`-n 8 --dist worksteal`) in the `redis` lane.
+- **Remaining bottleneck**: [`worker_history`](../package/src/pytest_obligation/integrations/celery_worker.py) still spawns two full `celery worker` subprocesses per history (`run` + `recover`), even on a `normal` run with no pending work, and runs each fault point sequentially within a test.
 - **Direction**:
-  - Skip spawning a second recovery worker when a `normal` run (or already-settled non-fault path) has no pending work, and avoid redundant idle/quiet sleeps when a custom `settled` predicate or broker/result check proves quiescence.
-  - Run independent `ProcessHistory` fault points concurrently (using isolated hostnames/queues/scratch dirs) or shrink fixed wait overheads in `running_worker` / `_idle` without weakening fault observation.
-  - Parallelize `examples/rq_tutorial` with `pytest-xdist` (`-n`) and trim unnecessary subprocess overhead in [`scripts/check_celery_regressions.py`](../scripts/check_celery_regressions.py).
-- **Verification**: Preserve every fault injection, negative control, and Celery upstream regression check (`#10752` and `#10759`) while measurably cutting `redis` CI lane time.
+  - Skip spawning a second recovery worker when a `normal` run (or already-settled non-fault path) has no pending work, and short-circuit idle waits when a custom `settled` predicate or broker/result check proves quiescence.
+  - Evaluate running independent `ProcessHistory` fault points concurrently (using isolated hostnames/queues/scratch dirs) without weakening fault observation.
+- **Verification**: Preserve every fault injection, negative control, and Celery upstream regression check (`#10752` and `#10759`) in [`scripts/check_celery_regressions.py`](../scripts/check_celery_regressions.py) while cutting `redis` lane time further.
 
-### 2.2 Extend psycopg 3 pipeline batching to autocommit DML
-- **Bottleneck**: [`execute_reporting_autocommit_write`](../package/src/pytest_obligation/integrations/django/writes.py) batches autocommit `SELECT` via `database.pipeline()` (1 RTT instead of 4), while autocommit `INSERT`/`UPDATE`/`DELETE`/`MERGE`/`WITH` still pay 4 serial RTTs (`BEGIN`, statement, `pg_current_xact_id_if_assigned()`, `COMMIT`).
-- **Direction**:
-  - Extend the psycopg 3 `database.pipeline()` fast path to single-statement autocommit DML (`_TRANSACTIONAL_STATEMENTS`) with the exact same guards (non-`many`, single statement, no server-side cursor, single execute wrapper, explicit `ROLLBACK` on error).
-- **Verification**: Full Django + psycopg2 + psycopg3 test suites, verifying `cursor.rowcount`, `cursor.statusmessage`, zero-row function writes, and `WorkerDied` crash boundaries remain identical.
+### 2.2 Extend psycopg 3 pipeline batching to autocommit DML *(Shipped in `#246`)*
+- **Status**: Shipped in `#246`. [`execute_reporting_autocommit_write`](../package/src/pytest_obligation/integrations/django/writes.py) now batches all single-statement autocommit `_TRANSACTIONAL_STATEMENTS` (`SELECT`, `WITH`, `VALUES`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`) through psycopg 3's single-RTT `database.pipeline()` path, verified by `test_autocommit_dml_probe_batches_on_supported_psycopg3_connections` in [`test_commit_observer.py`](../package/tests/django/test_commit_observer.py).
 
 ### 2.3 Parallelize Saleor and heavy demo/crash-history suites
-- **Bottleneck**: `demos/saleor_checkout` runs serially (~3m 21s test time), with single `HandoffHistory` cases taking 34s.
+- **Bottleneck**: Post-`#246`, `saleor` is now the CI critical path at **3m 24s** (single-worker; individual `HandoffHistory` cases take up to ~25–34s).
 - **Direction**:
-  - Enable `pytest-xdist` parallelism in `saleor` CI (with isolated worker databases) and evaluate splitting heavy demo suites or deduplicating redundant clean/probe runs in [`crash_histories.py`](../package/src/pytest_obligation/crash_histories.py) without weakening the repeatability control.
+  - Enable `pytest-xdist` parallelism in `saleor` CI (with isolated worker databases) and evaluate deduplicating redundant clean/probe runs in [`crash_histories.py`](../package/src/pytest_obligation/crash_histories.py) without weakening the repeatability control.
 - **Verification**: Identical executed contract counts, xfail outcomes, and `check_adoption_cases.py` verification in CI.
 
 ---
@@ -115,7 +111,7 @@ As documented in [What a green result means](../package/docs/what-a-green-result
 
 ## Suggested Execution Order
 
-1. **Track 2 (Speed & CI Critical Path)** — Immediate multiplier on every subsequent PR (`8m → 2–3m` feedback loop).
-2. **Track 3.1 (Commit provenance in `HistoriesDiverged`)** — Small surface area, high daily debugging payoff.
-3. **Track 1.1 & 1.2 (Cross-xdist lock order and targeted contention tests, multi-connection commit visibility)** — Closes the two highest-risk silent false negatives in real Django/PostgreSQL suites.
-4. **Track 1.3–1.5, 3.2–3.3, and Track 4** — Incremental hardening, ergonomics, and new profile coverage.
+1. **Track 1.1, 1.3 & Track 4.3 (Cross-xdist lock order, double-fault recovery, deterministic SQL interleaving)** — Close the highest-risk silent false negatives in real Django/PostgreSQL suites.
+2. **Track 2.3 & 2.1 (Parallelize Saleor CI and trim remaining Celery worker cold-starts)** — Push full CI from 4m 00s toward ~2m.
+3. **Track 3.1 (Commit provenance in `HistoriesDiverged`)** — Small surface area, high daily debugging payoff.
+4. **Track 1.2, 1.4–1.5, 3.2–3.3, and Track 4.1–4.2** — Multi-alias commit visibility, `CALL` detection, ergonomics, and new profile coverage.
