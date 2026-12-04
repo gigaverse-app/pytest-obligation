@@ -589,8 +589,13 @@ def test_in_process_async_is_opt_in_and_finds_stdlib_background_handoffs(tmp_pat
                 ensure_future(coro)
                 loop = asyncio.get_running_loop()
                 loop.create_task(coro)
+                async with asyncio.TaskGroup() as tg:
+                    tg.create_task(coro)
                 with ThreadPoolExecutor() as pool:
                     pool.submit(work)
+                # Reassigning a former client variable to an unrelated object clears the binding:
+                pool = Form()
+                pool.submit()
                 ThreadPoolExecutor().submit(work)
                 threading.Thread(target=work).start()
                 thread = threading.Thread(target=work)
@@ -598,6 +603,7 @@ def test_in_process_async_is_opt_in_and_finds_stdlib_background_handoffs(tmp_pat
                 BgWorker().start()
                 # Non-handoffs and unrelated objects must not count:
                 await asyncio.sleep(0)
+                asyncio.run(coro)
                 threading.Lock().acquire()
                 TaskService().create_task("buy milk")
                 Form().submit()
@@ -613,4 +619,4 @@ def test_in_process_async_is_opt_in_and_finds_stdlib_background_handoffs(tmp_pat
     opted_in_root = tmp_path / "opted_in"
     opted_in_root.mkdir()
     opted_in = _sites(opted_in_root, files, sites='["in-process-async"]')
-    assert opted_in == {"shop.workers.dispatch": ["in-process-async"] * 8}
+    assert opted_in == {"shop.workers.dispatch": ["in-process-async"] * 9}

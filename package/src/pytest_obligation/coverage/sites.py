@@ -79,6 +79,8 @@ class SiteKind(HarnessModel):
     task_methods: frozenset[str] = frozenset()
     #: Calls that hand work off when their first argument is a registered task.
     task_argument_calls: frozenset[str] = frozenset()
+    #: Methods on a registered task that build a runnable/pipable message object (e.g. Dramatiq's ``actor.message()``).
+    message_methods: frozenset[str] = frozenset()
     #: Methods that hand work off when referenced on the framework itself or on an object
     #: it returned (``django_rq.get_queue(...).enqueue``), for frameworks that take any callable.
     client_methods: frozenset[str] = frozenset()
@@ -122,6 +124,7 @@ DRAMATIQ = SiteKind(
     packages=frozenset({"dramatiq", "django_dramatiq"}),
     task_decorators=frozenset({"actor"}),
     task_methods=frozenset({"send", "send_with_options"}),
+    message_methods=frozenset({"message", "message_with_options"}),
     client_methods=frozenset({"run", "enqueue"}),
 )
 RQ = SiteKind(
