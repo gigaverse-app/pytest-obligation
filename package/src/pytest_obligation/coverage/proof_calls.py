@@ -8,6 +8,7 @@ It does not resolve local proof aliases or reflective getattr calls.
 import ast
 from collections.abc import Iterator, Mapping
 
+from pytest_obligation._internal.python_source import within_packages
 from pytest_obligation.coverage.project import dotted_parts, terminal_name
 from pytest_obligation.models import HarnessModel
 
@@ -23,10 +24,6 @@ class ProofCall(HarnessModel):
     module: str
     proof: str
     line: int
-
-
-def _in_harness(module: str) -> bool:
-    return any(module == prefix or module.startswith(f"{prefix}.") for prefix in _HARNESS_PACKAGES)
 
 
 def _harness_names(tree: ast.Module) -> tuple[set[str], set[str]]:
@@ -46,13 +43,17 @@ def _harness_names(tree: ast.Module) -> tuple[set[str], set[str]]:
         if isinstance(node, ast.ImportFrom) and node.module:
             for alias in node.names:
                 bound = alias.asname or alias.name
-                if _in_harness(node.module) and alias.name.startswith("assert_") and alias.name not in _NOT_PROOFS:
+                if (
+                    within_packages(node.module, _HARNESS_PACKAGES)
+                    and alias.name.startswith("assert_")
+                    and alias.name not in _NOT_PROOFS
+                ):
                     proofs.add(bound)
-                elif _in_harness(f"{node.module}.{alias.name}") and alias.name.islower():
+                elif within_packages(f"{node.module}.{alias.name}", _HARNESS_PACKAGES) and alias.name.islower():
                     modules.add(bound)
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if _in_harness(alias.name) and alias.asname:
+                if within_packages(alias.name, _HARNESS_PACKAGES) and alias.asname:
                     modules.add(alias.asname)
     return proofs, modules
 
@@ -128,7 +129,7 @@ def _proof_called(call: ast.Call, proofs: set[str], modules: set[str]) -> str | 
     ):
         parts = dotted_parts(call.func.value)
         owner = None if parts is None else [parts[0], *parts[1]]
-        if owner is not None and (owner[0] in modules or _in_harness(".".join(owner))):
+        if owner is not None and (owner[0] in modules or within_packages(".".join(owner), _HARNESS_PACKAGES)):
             return call.func.attr
     return None
 

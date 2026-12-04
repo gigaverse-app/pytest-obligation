@@ -214,3 +214,23 @@ def row_write(sql: str, cursor: Any) -> RowWrite | None:
         return None
     rows = int(status[-1]) if status[-1].isdigit() else 0
     return RowWrite(command=status[0], rows=rows, target=_target(sql)) if rows else None
+
+
+_FUNCTION_CALL_RE = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_$.]*)\s*\(")
+
+
+def statement_summary(sql: str, cursor: Any) -> str:
+    """Compact human-readable SQL summary (command + target or function) for diagnostics."""
+    write = row_write(sql, cursor)
+    if write is not None:
+        return str(write)
+    keyword = leading_keyword(sql)
+    if keyword in _ROW_WRITES:
+        target = _target(sql)
+        return f"{keyword} {target}" if target != "?" else keyword
+    if keyword in {"SELECT", "CALL"}:
+        rest = statement_text(sql)[len(keyword) :]
+        match = _FUNCTION_CALL_RE.search(rest)
+        if match:
+            return f"{keyword} {match.group(1)}(...)"
+    return keyword or "SQL"
