@@ -30,6 +30,7 @@ independently callable so an adopter declares only what it implements.
 from collections.abc import Callable
 from typing import Any
 
+from pytest_obligation._interleave import Interleaver, checked_interleave
 from pytest_obligation.binding import (
     INVOCATION_AUTHORING_OPERATIONS,
     assert_binding_reaches_production,
@@ -79,6 +80,14 @@ class SupersededSnapshot(HarnessModel):
 
     #: Run the real worker with the previously captured input.
     run_with_snapshot: Callable[[Any], Any]
+
+    #: Optional deterministic two-operation interleaver
+    #: ``(first, second) -> (first_result, second_result)`` (for example
+    #: :func:`pytest_obligation.integrations.django.mvcc_probes.django_sql_interleaver`).
+    #: When supplied, :func:`assert_concurrent_supersede_does_not_write` runs
+    #: ``run_with_snapshot`` interleaved with ``supersede`` on a concurrent
+    #: boundary so check-then-act staleness guards fail deterministically.
+    interleave_supersede: Interleaver | None = None
 
 
 def assert_snapshot_transitions_are_production_bound(snapshot: SupersededSnapshot) -> None:
@@ -154,10 +163,49 @@ def assert_superseded_snapshot_does_not_write(snapshot: SupersededSnapshot) -> N
     )
 
 
+def assert_concurrent_supersede_does_not_write(snapshot: SupersededSnapshot) -> None:
+    """
+    A supersession that commits while the worker is mid-flight must not be overwritten.
+
+    :func:`assert_superseded_snapshot_does_not_write` supersedes sequentially before
+    invoking the worker, which a check-then-act worker (reading the current version
+    in Python, then issuing an unguarded ``UPDATE``) still passes. When the binding
+    supplies :attr:`~SupersededSnapshot.interleave_supersede`, this proof runs
+    ``run_with_snapshot`` interleaved with ``supersede`` on a concurrent boundary and
+    asserts the final observed state matches the superseded state.
+
+    No-op when ``interleave_supersede`` is unset so existing sequential adopters are
+    unaffected.
+    """
+    if snapshot.interleave_supersede is None:
+        return
+    worker_input = snapshot.take_snapshot()
+
+    def run_supersede() -> Any:
+        snapshot.supersede()
+        return snapshot.observe()
+
+    _, after_supersede = checked_interleave(
+        snapshot.interleave_supersede,
+        lambda: snapshot.run_with_snapshot(worker_input),
+        run_supersede,
+        label=f"{snapshot.name}: interleave_supersede",
+        operations=("run_with_snapshot()", "supersede()"),
+    )
+    final = snapshot.observe()
+    assert final == after_supersede, (
+        f"{snapshot.name}: a worker interleaved with a concurrent supersede() overwrote the "
+        f"superseded state ({after_supersede!r} -> {final!r}). Checking staleness before "
+        f"writing without a row lock or atomic fenced predicate leaves a TOCTOU window where "
+        f"the stale worker clobbers the newer state"
+    )
+
+
 SNAPSHOT_PROOFS: tuple[Callable[[SupersededSnapshot], None], ...] = (
     assert_snapshot_transitions_are_production_bound,
     assert_current_snapshot_writes,
     assert_superseded_snapshot_does_not_write,
+    assert_concurrent_supersede_does_not_write,
 )
 
 

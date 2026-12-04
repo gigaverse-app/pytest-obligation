@@ -78,6 +78,7 @@ from datetime import timedelta  # noqa: F401 - referenced in an annotation
 from typing import Any
 from uuid import UUID
 
+from pytest_obligation._interleave import Interleaver, checked_interleave
 from pytest_obligation.binding import (
     INVOCATION_AUTHORING_OPERATIONS,
     assert_test_binding_delegates_to_production,
@@ -171,6 +172,14 @@ class FencedOwnership(HarnessModel):
     #: racer's lock waits at half of it, so a correct claim that holds its lock
     #: longer than that needs a larger value here.
     race_timeout: float = 10.0
+
+    #: Optional deterministic two-operation interleaver
+    #: ``(first, second) -> (first_result, second_result)`` (for example
+    #: :func:`pytest_obligation.integrations.django.mvcc_probes.django_sql_interleaver`).
+    #: When supplied, :func:`assert_claim_is_exclusive_across_connections` drives
+    #: the two competing ``claim()`` calls through it instead of relying solely on
+    #: a thread barrier, deterministically exposing check-then-act claim races.
+    claim_interleaver: Interleaver | None = None
 
     def model_post_init(self, _context: Any) -> None:
         _validate_race_timeout("FencedOwnership race_timeout", self.race_timeout)
@@ -633,7 +642,10 @@ def assert_claim_is_exclusive_across_connections(ownership: FencedOwnership, *, 
     do". That was wrong — this proof does exactly that — and the claim is
     withdrawn.
 
-    The race pattern: one thread per racer, each inside the host's
+    A supplied claim interleaver owns its scheduling and deadline. Configure
+    the Django interleaver's timeout to bound its SQL-boundary wait.
+
+    The default race uses one thread per racer, each inside the host's
     ``connection_scope()`` so it runs on its own database connection and
     releases it on exit, a barrier to force the overlap, and exceptions
     collected rather than swallowed.
@@ -666,6 +678,34 @@ def assert_claim_is_exclusive_across_connections(ownership: FencedOwnership, *, 
     _validate_race_timeout("race timeout", timeout)
     ownership.make_claimable()
 
+    if ownership.claim_interleaver is not None:
+        try:
+            first_claim, second_claim = checked_interleave(
+                ownership.claim_interleaver,
+                ownership.claim,
+                ownership.claim,
+                label=f"{ownership.name}: claim_interleaver",
+                operations=("first claim()", "second claim()"),
+            )
+        except (AssertionError, TimeoutError):
+            raise
+        except Exception as error:
+            raise AssertionError(
+                f"{ownership.name}: a deterministically interleaved claim raised instead of losing cleanly: "
+                f"{error!r}. Losing a claim race is an ordinary outcome and must return None, not error"
+            ) from error
+        claims: list[tuple[Any, UUID] | None] = [first_claim, second_claim]
+    else:
+        claims = _barrier_claims(ownership, timeout)
+    winners = [claim for claim in claims if claim is not None]
+    assert len(winners) == 1, (
+        f"{ownership.name}: {len(winners)} of 2 concurrent claims won "
+        f"({winners!r}). The claim is not atomic, so two workers would execute "
+        f"the same effect at the same time"
+    )
+
+
+def _barrier_claims(ownership: FencedOwnership, timeout: float) -> list[tuple[Any, UUID] | None]:
     barrier = threading.Barrier(2)
     claims: list[tuple[Any, UUID] | None] = []
     errors: list[BaseException] = []
@@ -714,12 +754,7 @@ def assert_claim_is_exclusive_across_connections(ownership: FencedOwnership, *, 
         f"{timeout / 2:g}s, half the race's {timeout:g}s: a claim that correctly holds its lock longer "
         f"than that needs a larger FencedOwnership.race_timeout"
     )
-    winners = [claim for claim in claims if claim is not None]
-    assert len(winners) == 1, (
-        f"{ownership.name}: {len(winners)} of 2 concurrent claims won "
-        f"({winners!r}). The claim is not atomic, so two workers would execute "
-        f"the same effect at the same time"
-    )
+    return claims
 
 
 FENCED_OWNERSHIP_PROOFS: tuple[Callable[[FencedOwnership], None], ...] = (

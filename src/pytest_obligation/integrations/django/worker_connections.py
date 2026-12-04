@@ -39,10 +39,23 @@ wrappers each worker captured with :func:`worker_connection_wrapper`.
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 from django.db import DEFAULT_DB_ALIAS, connections
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.postgresql.psycopg_any import is_psycopg3
+
+
+def _raw_backend_pid(raw: Any) -> int:
+    return int(raw.info.backend_pid if is_psycopg3 else raw.get_backend_pid())
+
+
+def backend_pid(database: BaseDatabaseWrapper) -> int:
+    """Return the PostgreSQL backend PID from libpq without sending a SQL round-trip."""
+    database.ensure_connection()
+    raw = database.connection
+    assert raw is not None, "an open PostgreSQL connection is required to read its backend PID"
+    return _raw_backend_pid(raw)
 
 
 @contextmanager
@@ -98,7 +111,7 @@ def end_stalled_worker_sessions(workers: Iterable[BaseDatabaseWrapper]) -> list[
         raw = worker.connection
         if worker.vendor != "postgresql" or raw is None:
             continue
-        pid = raw.info.backend_pid if is_psycopg3 else raw.get_backend_pid()
+        pid = _raw_backend_pid(raw)
         with connections[worker.alias].cursor() as cursor:
             cursor.execute("SELECT pg_terminate_backend(%s, 1000)", [pid])
         pids.append(pid)

@@ -774,3 +774,69 @@ def test_a_connection_scope_setup_failure_is_reported_by_the_race() -> None:
     with hosted(current_host().model_copy(update={"connection_scope": broken_scope})):
         with pytest.raises(AssertionError, match="raised instead of losing cleanly.*cannot open the worker connection"):
             assert_claim_is_exclusive_across_connections(_binding(_LockedClaims()), timeout=0.1)
+
+
+def test_claim_interleaver_deterministically_catches_check_then_act_and_accepts_atomic_claim() -> None:
+    """Deterministic interleaving exposes non-atomic check-then-act claims without thread timing."""
+
+    class _PausableCheckThenAct(_InMemoryOwner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_after_read: Callable[[], None] | None = None
+
+        def claim(self) -> tuple[int, UUID] | None:
+            for row_id, row in sorted(self.rows.items()):
+                if row.state == "READY":
+                    hook = self.on_after_read
+                    self.on_after_read = None
+                    if hook is not None:
+                        hook()
+                    row.state = "CLAIMED"
+                    row.token = uuid4()
+                    row.lease_expires_at = self.clock + _LEASE_SECONDS
+                    return (row_id, row.token)
+            return None
+
+    buggy = _PausableCheckThenAct()
+
+    def interleave_after_read(first: Callable[[], object], second: Callable[[], object]) -> tuple[object, object]:
+        second_results: list[object] = []
+        buggy.on_after_read = lambda: second_results.append(second())
+        first_result = first()
+        assert len(second_results) == 1
+        return (first_result, second_results[0])
+
+    with pytest.raises(AssertionError, match="2 of 2 concurrent claims won"):
+        assert_claim_is_exclusive_across_connections(
+            _binding(buggy).model_copy(update={"claim_interleaver": interleave_after_read})
+        )
+
+    # Atomic claim (returns None on second call) passes under the same interleaver contract.
+    atomic = _LockedClaims()
+    assert_claim_is_exclusive_across_connections(
+        _binding(atomic).model_copy(update={"claim_interleaver": lambda first, second: (first(), second())})
+    )
+
+
+def test_claim_interleaver_reports_claim_errors_and_preserves_positive_control_assertions() -> None:
+    def raises_runtime(_first: Callable[[], object], _second: Callable[[], object]) -> tuple[object, object]:
+        raise RuntimeError("serialization failure")
+
+    with pytest.raises(AssertionError, match="deterministically interleaved claim raised.*serialization failure"):
+        assert_claim_is_exclusive_across_connections(
+            _binding(_LockedClaims()).model_copy(update={"claim_interleaver": raises_runtime})
+        )
+
+    def fails_positive_control(_first: Callable[[], object], _second: Callable[[], object]) -> tuple[object, object]:
+        raise AssertionError("positive control failed: SQL pattern unmatched")
+
+    with pytest.raises(AssertionError, match="positive control failed: SQL pattern unmatched"):
+        assert_claim_is_exclusive_across_connections(
+            _binding(_LockedClaims()).model_copy(update={"claim_interleaver": fails_positive_control})
+        )
+
+
+def test_claim_interleaver_cannot_invent_a_losing_claim() -> None:
+    binding = _binding(_LockedClaims()).model_copy(update={"claim_interleaver": lambda first, _second: (first(), None)})
+    with pytest.raises(AssertionError, match="without running second claim"):
+        assert_claim_is_exclusive_across_connections(binding)
