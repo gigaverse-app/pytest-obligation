@@ -96,3 +96,125 @@ def test_worker_preserves_none_observed_before_in_run_recovery(monkeypatch):
     )
     assert history.run("task_prerun") == ("job", 1, None)
     assert history.observe("job") == "settled"
+
+
+def test_worker_history_skips_redundant_recovery_worker_only_on_clean_empty_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from pytest_obligation.integrations import celery_worker
+
+    starts: list[str | None] = []
+    queues_empty = True
+    exit_code = 0
+
+    @contextmanager
+    def fake_worker(_app, *, fault=None, marker=None, **_kwargs):
+        starts.append(fault)
+        if fault is not None and marker is not None:
+            marker.touch()
+        yield SimpleNamespace(returncode=exit_code, poll=lambda: exit_code)
+
+    monkeypatch.setattr(celery_worker, "running_worker", fake_worker)
+    monkeypatch.setattr(celery_worker, "_broker_queues_empty", lambda *_args, **_kwargs: queues_empty)
+
+    baseline = worker_history(
+        name="clean baseline",
+        app="test:app",
+        task="send",
+        send=lambda: "job-1",
+        observe=lambda _: "done",
+        settled=lambda _: True,
+        initial="pending",
+        expected="done",
+        quiet=0,
+    )
+    # Clean baseline with empty queues: recover() skips spawning a redundant second worker.
+    assert baseline.run(None) == ("job-1", 0)
+    baseline.recover("job-1")
+    assert starts == [None]
+
+    # Fault run: recover() ALWAYS spawns a real recovery worker.
+    starts.clear()
+    assert baseline.run("task_prerun") == ("job-1", 1, "done")
+    baseline.recover("job-1")
+    assert starts == ["task_prerun", None]
+
+    # Non-zero exit code even without an injected fault: recover() spawns a real recovery worker.
+    starts.clear()
+    exit_code = 1
+    assert baseline.run(None) == ("job-1", 0)
+    baseline.recover("job-1")
+    assert starts == [None, None]
+    exit_code = 0
+
+    # Baseline leaving a message queued: recover() spawns a real recovery worker.
+    starts.clear()
+    queues_empty = False
+    assert baseline.run(None) == ("job-1", 0)
+    baseline.recover("job-1")
+    assert starts == [None, None]
+
+    # Custom recovery callback: recover() ALWAYS spawns a real recovery worker and invokes it.
+    starts.clear()
+    queues_empty = True
+    recovered: list[str] = []
+    with_recovery = worker_history(
+        name="with sweep",
+        app="test:app",
+        task="send",
+        send=lambda: "job-2",
+        observe=lambda _: "done",
+        settled=lambda _: True,
+        recovery=recovered.append,
+        initial="pending",
+        expected="done",
+        quiet=0,
+    )
+    assert with_recovery.run(None) == ("job-2", 0)
+    with_recovery.recover("job-2")
+    assert starts == [None, None]
+    assert recovered == ["job-2"]
+
+
+def test_idle_reuses_single_broker_connection_across_quiet_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from pytest_obligation.integrations import celery_worker
+
+    connections_opened = 0
+    polls = 0
+    now = 0.0
+
+    @contextmanager
+    def fake_connection():
+        nonlocal connections_opened
+        connections_opened += 1
+        yield SimpleNamespace(default_channel=object())
+
+    fake_app = SimpleNamespace(
+        conf=SimpleNamespace(task_default_queue="celery"),
+        connection_for_read=fake_connection,
+    )
+
+    def fake_idle(_app, _conn, _node, _queues) -> bool:
+        nonlocal polls
+        polls += 1
+        return True
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(celery_worker, "_load_application", lambda _app: fake_app)
+    monkeypatch.setattr(celery_worker, "_worker_idle_on_connection", fake_idle)
+    monkeypatch.setattr(celery_worker.time, "monotonic", lambda: now)
+    monkeypatch.setattr(celery_worker.time, "sleep", fake_sleep)
+
+    settled = celery_worker._idle("test:app", "worker@test", (), idle_for=0.6)
+    assert settled("handle") is True
+    assert connections_opened == 1
+    assert polls >= 3

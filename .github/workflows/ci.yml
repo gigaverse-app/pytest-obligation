@@ -51,7 +51,8 @@ jobs:
         run: >-
           uv run --no-project --python 3.14
           --with "$(python scripts/ci/selector_requirement.py)"
-          python -m unittest discover -s ci_tests -v
+          --with pytest --with pytest-xdist
+          pytest ci_tests -o "pythonpath=. ci_tests" -n auto --dist worksteal -v
       # Each lane-gated job's condition, the gate's lane-jobs and the lanes the workflow defines must agree.
       - name: Check aggregate gate against the execution lanes
         run: >-
