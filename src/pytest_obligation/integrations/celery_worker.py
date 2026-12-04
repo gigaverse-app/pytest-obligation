@@ -237,16 +237,19 @@ def worker_history(
     is_settled = settled if settled is not None else _idle(app, node, arguments, idle_for=max(IDLE_FOR, quiet))
 
     def worker(
-        fault: str | None = None, marker: Path | None = None, ready: Path | None = None
+        fault: str | None = None,
+        marker: Path | None = None,
+        ready: Path | None = None,
+        environment: Mapping[str, str] | None = None,
     ) -> AbstractContextManager[subprocess.Popen[bytes]]:
-        environment = env() if callable(env) else env
+        resolved_env = environment if environment is not None else (env() if callable(env) else env)
         return running_worker(
             app,
             fault=fault,
             task=task,
             marker=marker,
             ready=ready,
-            env=environment,
+            env=resolved_env,
             log=log,
             worker_args=arguments,
             worker_setup=worker_setup,
@@ -264,12 +267,18 @@ def worker_history(
         if settled is not None:
             time.sleep(quiet)
 
+    no_handle = object()
+    clean_baseline_handle: HandleT | object = no_handle
+
     def run(fault: str | None) -> tuple[HandleT, int] | tuple[HandleT, int, ObservationT]:
+        nonlocal clean_baseline_handle
+        clean_baseline_handle = no_handle
         sampled: tuple[HandleT, int, ObservationT] | None = None
+        run_env = env() if callable(env) else env
         with tempfile.TemporaryDirectory() as scratch:
             marker = Path(scratch) / "fault"
             ready = Path(scratch) / "ready"
-            with worker(fault, marker, ready) as process:
+            with worker(fault, marker, ready, environment=run_env) as process:
                 # The broker is restored before the worker stops, whether the run settles or not.
                 with broker_restored(broker_url) if fault == BROKER_FULL and broker_url else nullcontext():
                     handle = send()
@@ -296,6 +305,15 @@ def worker_history(
                         )
                     wait_until_settled(handle, process, ready, f"{name}: the task did not settle")
             happened = fault_happened(marker)
+            effective_broker_url = broker_url or (run_env.get("CELERY_BROKER_URL") if run_env else None)
+            if (
+                fault is None
+                and recovery is None
+                and process is not None
+                and process.returncode == 0
+                and _broker_queues_empty(app, arguments, broker_url=effective_broker_url)
+            ):
+                clean_baseline_handle = handle
         if sampled is not None:
             return sampled
         if fault is not None and happened:
@@ -303,6 +321,14 @@ def worker_history(
         return handle, 0
 
     def recover(handle: HandleT) -> None:
+        nonlocal clean_baseline_handle
+        # When an unfaulted baseline run settled cleanly, exited 0, left every consumed queue
+        # empty after shutdown restored any unacked messages, and declares no extra recovery
+        # step, starting a second empty worker would only wait out an idle window.
+        if recovery is None and clean_baseline_handle is not no_handle and clean_baseline_handle == handle:
+            clean_baseline_handle = no_handle
+            return
+        clean_baseline_handle = no_handle
         # REAL PRODUCTION: the worker starting again, then running until the work is settled.
         with tempfile.TemporaryDirectory() as scratch:
             ready = Path(scratch) / "ready"
@@ -342,6 +368,11 @@ def _node_name(worker_args: Sequence[str]) -> str:
     return f"obligation-{uuid4().hex[:12]}@{socket.gethostname()}"
 
 
+def _load_application(app: str) -> Any:
+    module, _, attribute = app.partition(":")
+    return getattr(importlib.import_module(module), attribute or "app")
+
+
 def _queues(application: Any, worker_args: Sequence[str]) -> tuple[str, ...]:
     """The queues the worker consumes: ``-Q``/``--queues`` from ``worker_args``, else the app's default queue."""
     for flag in ("-Q", "--queues"):
@@ -350,27 +381,59 @@ def _queues(application: Any, worker_args: Sequence[str]) -> tuple[str, ...]:
     return (application.conf.task_default_queue,)
 
 
+def _queues_empty(channel: Any, queues: Sequence[str]) -> bool:
+    from kombu.exceptions import ChannelError
+
+    for queue in queues:
+        try:
+            if channel.queue_declare(queue=queue, passive=True).message_count:
+                return False
+        except ChannelError:
+            # A queue never declared holds nothing.
+            continue
+    return True
+
+
+def _broker_queues_empty(app: str, worker_args: Sequence[str], *, broker_url: str | None = None) -> bool:
+    """Return True when every queue the worker consumes is empty after its process exited."""
+    application = _load_application(app)
+    queues = _queues(application, worker_args)
+    with application.connection_for_read(url=broker_url) as connection:
+        return _queues_empty(connection.default_channel, queues)
+
+
 #: How long the worker must stay idle before a history without its own ``settled`` counts it settled.
 IDLE_FOR = 1.0
 
 
 def _idle(app: str, node: str, worker_args: Sequence[str], *, idle_for: float = IDLE_FOR) -> Callable[[Any], bool]:
     """``settled`` for a history that names none: the worker idle at every reading for ``idle_for`` seconds."""
-    module, _, attribute = app.partition(":")
-    application = getattr(importlib.import_module(module), attribute or "app")
+    application = _load_application(app)
     queues = _queues(application, worker_args)
 
     def settled(_handle: Any) -> bool:
         # A message the broker has handed to the worker, but the worker has not read yet, shows nowhere: not in
         # the queue and not in the worker's state. Staying idle for a while is what rules it out.
         deadline = time.monotonic() + idle_for
-        while worker_idle(application, node, queues):
-            if time.monotonic() >= deadline:
-                return True
-            time.sleep(0.2)
+        with application.connection_for_read() as connection:
+            while _worker_idle_on_connection(application, connection, node, queues):
+                if time.monotonic() >= deadline:
+                    return True
+                time.sleep(0.2)
         return False
 
     return settled
+
+
+def _worker_idle_on_connection(application: Any, connection: Any, node: str, queues: Sequence[str]) -> bool:
+    if not _queues_empty(connection.default_channel, queues):
+        return False
+    inspect = application.control.inspect(destination=[node], connection=connection, timeout=0.5, limit=1)
+    for read in (inspect.active, inspect.reserved, inspect.scheduled):
+        replies = read()
+        if not replies or replies.get(node) != []:
+            return False
+    return True
 
 
 def worker_idle(application: Any, node: str, queues: Sequence[str]) -> bool:
@@ -383,23 +446,8 @@ def worker_idle(application: Any, node: str, queues: Sequence[str]) -> bool:
     broker as ``application`` is configured, so the test process must use the
     worker's broker.
     """
-    from kombu.exceptions import ChannelError
-
     with application.connection_for_read() as connection:
-        channel = connection.default_channel
-        for queue in queues:
-            try:
-                if channel.queue_declare(queue=queue, passive=True).message_count:
-                    return False
-            except ChannelError:
-                # A queue never declared holds nothing.
-                continue
-        inspect = application.control.inspect(destination=[node], connection=connection, timeout=0.5, limit=1)
-        for read in (inspect.active, inspect.reserved, inspect.scheduled):
-            replies = read()
-            if not replies or replies.get(node) != []:
-                return False
-    return True
+        return _worker_idle_on_connection(application, connection, node, queues)
 
 
 def broker_restored(broker_url: str) -> AbstractContextManager[None]:
@@ -620,8 +668,7 @@ def _install(app: Any, fault: str, task: str) -> None:
 
 def main(argv: Sequence[str]) -> None:
     """The child: import the application, install its one fault, run its worker."""
-    module, _, attribute = argv[0].partition(":")
-    app = getattr(importlib.import_module(module), attribute or "app")
+    app = _load_application(argv[0])
     fault = os.environ.get(FAULT_VARIABLE, "")
     if fault:
         _install(app, fault, os.environ[_TASK])
