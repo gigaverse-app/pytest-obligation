@@ -311,6 +311,10 @@ def task_failure_limit(kind: str) -> Iterator[BoundedRetry]:
 
 
 def _concurrent_focal_point_edit() -> None:
+    # ARRANGE: upload a real image with feature detection enabled and capture the queued task payload.
+    # REAL PRODUCTION: Wagtail's set_image_focal_point_task interleaved with the admin image edit view.
+    # EXTERNAL SEAM: Willow's face detector returns fixed coordinates; SQL and ORM saves stay real.
+    # OBSERVE: the persisted focal point after automatic detection races a concurrent manual edit.
     with focal_point_snapshot(an_image) as snapshot:
         assert_concurrent_supersede_does_not_write(snapshot)
 

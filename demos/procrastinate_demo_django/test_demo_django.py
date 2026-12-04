@@ -58,7 +58,6 @@ from pytest_obligation.contract import Disposition
 from pytest_obligation.integrations import procrastinate as integration
 from pytest_obligation.integrations.django.admission import AdmissionInterrupted, interrupt_after_statement
 from pytest_obligation.integrations.django.lock_order import assert_consistent_lock_order, record_lock_order
-from pytest_obligation.integrations.django.mvcc_probes import django_sql_interleaver
 from pytest_obligation.integrations.procrastinate import (
     attempts_by_job,
     django_worker_once,
@@ -142,15 +141,7 @@ def the_demos_ownership() -> FencedOwnership:
     # REAL PRODUCTION: procrastinate's register_worker, fetch_job, finish_job, heartbeat and reclaim recipe.
     # EXTERNAL SEAM: none; the integration expires a worker's heartbeat to stand for its death.
     # OBSERVE: the job's status and owner, and the owner's heartbeat.
-    return integration.ownership(
-        app,
-        defer=defer_indexing,
-        queue=QUEUE,
-        claim_interleaver=django_sql_interleaver(
-            match=lambda sql: "procrastinate_fetch_job" in sql.lower(),
-            when="before",
-        ),
-    )
+    return integration.ownership(app, defer=defer_indexing, queue=QUEUE)
 
 
 def the_demos_retention() -> Retention:
