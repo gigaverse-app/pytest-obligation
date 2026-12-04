@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.1.0](https://github.com/gigaverse-app/pytest-obligation/compare/v1.0.0...v1.1.0) (2026-12-04)
+
+
+### Features
+
+* **coverage:** scan Celery task classes, Dramatiq groups/pipelines, and opt-in in-process-async ([#260](https://github.com/gigaverse-app/pytest-obligation/issues/260)) ([25c8e0c](https://github.com/gigaverse-app/pytest-obligation/commit/25c8e0c67e2ad301272110c9afaf5a781c256fbb))
+* **crash-histories:** record commit and boundary provenance in HistoriesDiverged ([#256](https://github.com/gigaverse-app/pytest-obligation/issues/256)) ([586c1bd](https://github.com/gigaverse-app/pytest-obligation/commit/586c1bd1c04f705546e430f379b46dca8425a1cb))
+* **django:** multi-alias and cross-thread commit visibility ([#257](https://github.com/gigaverse-app/pytest-obligation/issues/257)) ([a90dd59](https://github.com/gigaverse-app/pytest-obligation/commit/a90dd5986a017b6522e74df536381b3dfd5b313f))
+
+
+### Bug fixes
+
+* **actions:** follow pytest-obligation v1 in workflows and adoption defaults ([#263](https://github.com/gigaverse-app/pytest-obligation/issues/263)) ([a58c3eb](https://github.com/gigaverse-app/pytest-obligation/commit/a58c3ebf18ced4a8184a953de6aa89e5ae157b9f))
+
 ## [1.0.0](https://github.com/gigaverse-app/pytest-obligation/compare/v0.29.0...v1.0.0) (2026-12-04)
 
 
