@@ -32,6 +32,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from uuid import uuid4
 
 from django.core.files.base import ContentFile
 from django.core.files.storage import FileSystemStorage
@@ -59,6 +60,7 @@ from pytest_obligation import (
     Claim,
     Decline,
     DueWorkSource,
+    ExtraProof,
     Findings,
     HandoffHistory,
     KnownGap,
@@ -68,10 +70,11 @@ from pytest_obligation import (
     ReplaySafeEffect,
     due_work_contract_suite,
 )
-from pytest_obligation.crash_histories import ExternalCall
+from pytest_obligation.crash_histories import ExternalCall, assert_crash_at_every_commit_converges
 from pytest_obligation.integrations.django.admission import AdmissionInterrupted, interrupt_after_statement
 from pytest_obligation.integrations.django_tasks import RUNS_ONCE, TaskOutcome, db_worker_once, worker_contract
 from pytest_obligation.profiles.catalog import ConvergenceFamily
+from pytest_obligation.profiles.eventual_convergence import assert_concurrent_supersede_does_not_write
 
 from . import cdn
 from .arrangements import enqueue_purge
@@ -307,6 +310,15 @@ def task_failure_limit(kind: str) -> Iterator[BoundedRetry]:
         )
 
 
+def _concurrent_focal_point_edit() -> None:
+    # ARRANGE: upload a real image with feature detection enabled and capture the queued task payload.
+    # REAL PRODUCTION: Wagtail's set_image_focal_point_task interleaved with the admin image edit view.
+    # EXTERNAL SEAM: Willow's face detector returns fixed coordinates; SQL and ORM saves stay real.
+    # OBSERVE: the persisted focal point after automatic detection races a concurrent manual edit.
+    with focal_point_snapshot(an_image) as snapshot:
+        assert_concurrent_supersede_does_not_write(snapshot)
+
+
 WAGTAIL_MEDIA = ObligationContract(
     name="wagtail: image and document lifecycle",
     adoption=Adoption.LEGACY,
@@ -367,6 +379,17 @@ WAGTAIL_MEDIA = ObligationContract(
         )
         for name in ("delete image", "delete document")
     },
+    extras=(
+        ExtraProof(
+            name="concurrent focal point edit is not overwritten by automatic detection",
+            run=_concurrent_focal_point_edit,
+            transactional=True,
+            gap=(
+                "Even when an editor saves a manual focal point while automatic detection is mid-flight "
+                "after reading the image row, Wagtail's unguarded save overwrites the editor's newer crop."
+            ),
+        ),
+    ),
 )
 
 
@@ -460,6 +483,22 @@ def purge_replay() -> ReplaySafeEffect:
     )
 
 
+def _fresh_purge_url() -> str:
+    url = f"http://localhost/recovery-crash/{uuid4().hex}/"
+    cdn.PURGED.pop(url, None)
+    return url
+
+
+PURGE_RECOVERY_CRASH = HandoffHistory(
+    name="purge worker dies during recovery",
+    arrange=_fresh_purge_url,
+    transition=enqueue_purge,
+    observe=lambda url: cdn.PURGED[url],
+    expected=1,
+    crash_recovery=True,
+)
+
+
 WAGTAIL_PUBLISHING = ObligationContract(
     name="wagtail: publishing a page behind a CDN",
     adoption=Adoption.LEGACY,
@@ -501,6 +540,17 @@ WAGTAIL_PUBLISHING = ObligationContract(
             "the old one cached. PUBLISH_FINDINGS pins each history"
         )
     },
+    extras=(
+        ExtraProof(
+            name="purge task survives a worker dying mid-recovery",
+            run=partial(assert_crash_at_every_commit_converges, WORKER, PURGE_RECOVERY_CRASH),
+            transactional=True,
+            gap=(
+                "If db_worker dies after committing its RUNNING claim on a queued purge task, "
+                "django-tasks-db never reclaims RUNNING rows so a restarted worker leaves the CDN unpurged."
+            ),
+        ),
+    ),
 )
 
 
