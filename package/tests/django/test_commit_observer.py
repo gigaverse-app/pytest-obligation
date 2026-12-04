@@ -423,6 +423,30 @@ def test_django_worker_killer_records_sql_and_call_site_provenance() -> None:
     assert f"SELECT {ref.FAIL_ATTEMPT_FUNCTION}(...)" in worker.commit_provenance[3]
 
 
+def test_rolled_back_savepoint_does_not_leak_into_commit_provenance() -> None:
+    pk = _running()
+    table = ref.LifecycleAttempt._meta.db_table
+
+    def aborted_savepoint_write() -> None:
+        ref.LifecycleAttempt.objects.create(status=Status.RUNNING)
+
+    def surviving_outer_write() -> None:
+        ref.LifecycleAttempt.objects.filter(pk=pk).update(status=Status.COMPLETE)
+
+    with django_worker_killer(None) as worker:
+        with transaction.atomic():
+            with transaction.atomic():
+                aborted_savepoint_write()
+                transaction.set_rollback(True)
+            surviving_outer_write()
+    assert worker.commits == 1
+    provenance = worker.commit_provenance[1]
+    assert f"UPDATE {table}" in provenance
+    assert f"INSERT {table}" not in provenance
+    assert "in surviving_outer_write" in provenance
+    assert "aborted_savepoint_write" not in provenance
+
+
 def test_django_histories_diverged_reports_commit_provenance() -> None:
     from pytest_obligation.crash_histories import HistoriesDiverged, assert_crash_at_every_commit_converges
     from pytest_obligation.host import hosted

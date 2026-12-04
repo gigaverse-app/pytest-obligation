@@ -54,21 +54,18 @@ def capture_call_site(
     fallback: str | None = None
     while frame is not None:
         module = str(frame.f_globals.get("__name__", ""))
-        if (
-            production_packages
-            and module
-            and not within_packages(module, _HARNESS_FRAME_PREFIXES)
-            and not within_packages(module, skip_prefixes)
-            and within_packages(module, production_packages)
-        ):
-            return _format_frame(frame, module)
-        if (
-            fallback is None
-            and module
-            and not within_packages(module, _NON_USER_FRAME_PREFIXES)
-            and not within_packages(module, skip_prefixes)
-        ):
-            fallback = _format_frame(frame, module)
+        if module and not (skip_prefixes and within_packages(module, skip_prefixes)):
+            if (
+                production_packages
+                and not within_packages(module, _HARNESS_FRAME_PREFIXES)
+                and within_packages(module, production_packages)
+            ):
+                return _format_frame(frame, module)
+            if fallback is None and not within_packages(module, _NON_USER_FRAME_PREFIXES):
+                site = _format_frame(frame, module)
+                if not production_packages:
+                    return site
+                fallback = site
         frame = frame.f_back
     return fallback
 

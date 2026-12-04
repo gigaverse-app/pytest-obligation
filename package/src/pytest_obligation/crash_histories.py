@@ -114,7 +114,7 @@ import concurrent.futures
 import functools
 import threading
 import traceback
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from inspect import getattr_static, isasyncgen, isawaitable, iscoroutine, iscoroutinefunction, isgenerator
@@ -512,15 +512,19 @@ class _Worker:
         refuse_dead_worker(self.dead, "the worker is dead; it calls nothing more")
 
     def commit_provenance(self, commit: int) -> str | None:
-        if self._database is None:
-            return None
-        mapping = getattr(self._database, "commit_provenance", None)
-        return mapping.get(commit) if isinstance(mapping, dict) else None
+        if isinstance(self._database, _HasCommitProvenance):
+            return self._database.commit_provenance.get(commit)
+        return None
 
     def call_provenance(self, call: int) -> str | None:
         if 1 <= call <= len(self.seams):
             return str(self.seams[call - 1])
         return None
+
+
+@runtime_checkable
+class _HasCommitProvenance(Protocol):
+    commit_provenance: Mapping[int, str]
 
 
 #: Which family's occurrence to fail in a run: (the family, the 1-based occurrence).
