@@ -20,6 +20,7 @@ unassessed guarantees and proofs omitted by selection. It does not change exit s
 """
 
 import json
+from collections import deque
 from collections.abc import Generator
 from importlib import import_module
 from pathlib import Path
@@ -33,7 +34,7 @@ from pytest_obligation.host import Host, configure
 from pytest_obligation.lock_order import (
     LockSequence,
     assert_consistent_lock_order,
-    capture_lock_sequences,
+    capture_lock_reports,
     dump_lock_sequences,
     load_lock_sequences,
 )
@@ -295,26 +296,28 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
                 item.user_properties.append(("obligation_histories", json.dumps(evidence)))
 
 
-_LOCK_SEQUENCES = pytest.StashKey[list[LockSequence]]()
+_LOCK_REPORTS = pytest.StashKey[deque[tuple[LockSequence, ...]]]()
 
 
 @pytest.hookimpl(wrapper=True)
-def pytest_runtest_protocol(item: pytest.Item) -> Generator[None, object, object]:
-    with capture_lock_sequences() as sequences:
-        item.stash[_LOCK_SEQUENCES] = sequences
+def pytest_runtestloop(session: pytest.Session) -> Generator[None, object, object]:
+    with capture_lock_reports() as queue:
+        session.config.stash[_LOCK_REPORTS] = queue
         try:
             return (yield)
         finally:
-            del item.stash[_LOCK_SEQUENCES]
+            del session.config.stash[_LOCK_REPORTS]
 
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_makereport(item: pytest.Item) -> Generator[None, pytest.TestReport, pytest.TestReport]:
     report = yield
-    # Send each phase's accepted transactions once, including work done by fixture setup.
-    if sequences := item.stash.get(_LOCK_SEQUENCES, None):
+    # Appending and popping batches are atomic across a worker's recorder threads.
+    if queue := item.config.stash.get(_LOCK_REPORTS, None):
+        sequences = []
+        while queue:
+            sequences.extend(queue.popleft())
         report.user_properties.append(("obligation_lock_order", dump_lock_sequences(sequences)))
-        sequences.clear()
     return report
 
 

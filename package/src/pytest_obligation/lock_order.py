@@ -4,12 +4,13 @@ Framework-free lock-order model, cycle detection, and cross-worker capture.
 Backend recorders (such as :mod:`pytest_obligation.integrations.django.lock_order`)
 produce :class:`LockSequence` instances and check them with
 :func:`assert_consistent_lock_order`. Sequences accepted into a process ledger
-are also recorded into the active pytest capture sink (:func:`capture_lock_sequences`)
-so ``pytest-xdist`` workers ship their edges to the controller, which checks the
-merged lock-order graph once at session end.
+are also queued for the next pytest phase report, including recordings from
+threads started by the test. The xdist controller checks the merged graph at
+session end. Explicit captures can inspect sequences in their own context.
 """
 
 import json
+from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -59,6 +60,25 @@ def assert_consistent_lock_order(sequences: Iterable[LockSequence]) -> None:
 _sink: ContextVar[list[LockSequence] | None] = ContextVar("obligation_lock_order", default=None)
 
 
+# Pytest runs one item per worker process. Recorder threads in that worker
+# publish completed batches to the same queue, even without a copied Context.
+_ReportQueue = deque[tuple[LockSequence, ...]]
+_reports: _ReportQueue | None = None
+
+
+@contextmanager
+def capture_lock_reports() -> Iterator[_ReportQueue]:
+    """Queue accepted recordings from all threads until pytest's test loop finishes."""
+    global _reports
+    previous = _reports
+    queue: _ReportQueue = deque()
+    _reports = queue
+    try:
+        yield queue
+    finally:
+        _reports = previous
+
+
 @contextmanager
 def capture_lock_sequences() -> Iterator[list[LockSequence]]:
     """Capture accepted lock sequences emitted during a test phase for cross-worker merging."""
@@ -71,11 +91,14 @@ def capture_lock_sequences() -> Iterator[list[LockSequence]]:
 
 
 def record_lock_sequences(sequences: Iterable[LockSequence]) -> None:
-    """Record accepted lock sequences into the active pytest phase sink, if any."""
+    """Publish accepted sequences to the active pytest session and local capture."""
+    queue = _reports
+    if queue is not None:
+        sequences = tuple(sequences)
+        queue.append(sequences)
     sink = _sink.get()
-    if sink is None:
-        return
-    sink.extend(sequences)
+    if sink is not None:
+        sink.extend(sequences)
 
 
 def dump_lock_sequences(sequences: Iterable[LockSequence]) -> str:

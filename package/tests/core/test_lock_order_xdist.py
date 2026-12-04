@@ -24,12 +24,15 @@ def test_lock_sequence_serialization_round_trip() -> None:
 def test_opposing_lock_orders_across_xdist_workers_fail_session(pytester: pytest.Pytester) -> None:
     pytester.makepyfile(
         test_forward="""
+            from concurrent.futures import ThreadPoolExecutor
             import pytest
             from pytest_obligation.lock_order import LockSequence, record_lock_sequences
 
             @pytest.fixture
             def setup_lock(worker_id):
-                record_lock_sequences([LockSequence(label=worker_id, tables=("alpha", "beta"))])
+                sequence = LockSequence(label=worker_id, tables=("alpha", "beta"))
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(record_lock_sequences, [sequence]).result()
 
             def test_forward(setup_lock):
                 pass
