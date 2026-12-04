@@ -741,9 +741,83 @@ class _BaseScenario(NamedTuple):
     crash_after_call: int | None = None
     inject: _Injection | None = None
 
+    @property
+    def expects_transition_fault(self) -> bool:
+        return self.crash_after is not None or self.crash_after_call is not None or self.inject is not None
 
-def _recovery_death_label(base_label: str, death: str) -> str:
-    return death if base_label == "normal operation" else f"{base_label}; {death}"
+
+class _RecoveryCrash(NamedTuple):
+    crash_after: int | None = None
+    crash_after_call: int | None = None
+
+    def label_for(self, base_label: str) -> str:
+        # Invariant: a recovery crash targets exactly one boundary (commit or external call).
+        assert (self.crash_after is None) != (self.crash_after_call is None)
+        death = (
+            f"recovery died after commit {self.crash_after}"
+            if self.crash_after is not None
+            else f"recovery died after external call {self.crash_after_call}"
+        )
+        return death if base_label == "normal operation" else f"{base_label}; {death}"
+
+
+class _RecoveryPass(NamedTuple):
+    commits: int = 0
+    calls: int = 0
+    exercised: tuple[int, ...] = ()
+
+
+def _observe_midpoint(
+    delivery: Delivery,
+    history: HandoffHistory[Any, Any],
+    handle: Any,
+    label: str,
+    expected_midway: Any,
+) -> Any:
+    midway = history.observe(handle)
+    if label in history.expected_at_fault:
+        assert_expected_outcome(
+            f"{delivery.name}: handoff {history.name!r} — {label} before recovery",
+            expected_midway,
+            midway,
+        )
+    return midway
+
+
+def _run_recovery_pass(
+    session: DeliverySession,
+    delivery: Delivery,
+    history: HandoffHistory[Any, Any],
+    label: str,
+    recovery_crash: _RecoveryCrash | None,
+) -> _RecoveryPass:
+    crash_after = recovery_crash.crash_after if recovery_crash is not None else None
+    crash_after_call = recovery_crash.crash_after_call if recovery_crash is not None else None
+    with _worker(
+        history,
+        crash_after,
+        crash_after_call,
+        None,
+        seams=(*history.external_calls, *history.recovery_external_calls),
+        include_fault_families=False,
+    ) as rec_worker:
+        _execute_in_worker(
+            lambda: _invoke_recovery(session, delivery, history),
+            rec_worker,
+            subject=f"recovery of handoff {history.name!r}",
+        )
+        if recovery_crash is not None:
+            # Invariant: a recovery-crash history must die at its planned boundary;
+            # silent survival would leave the replay indistinguishable from a clean pass.
+            assert rec_worker.dead, (
+                f"{delivery.name}: handoff {history.name!r} — {label} never reached the recovery crash "
+                "boundary on replay"
+            )
+        return _RecoveryPass(
+            commits=rec_worker.commits,
+            calls=rec_worker.calls,
+            exercised=_exercised_indices(history.recovery_external_calls, rec_worker.seams),
+        )
 
 
 def _run(
@@ -751,24 +825,16 @@ def _run(
     history: HandoffHistory[Any, Any],
     scenario: _BaseScenario,
     *,
-    recovery_crash_after: int | None = None,
-    recovery_crash_after_call: int | None = None,
+    recovery_crash: _RecoveryCrash | None = None,
 ) -> HistoryRun:
-    label = scenario.label
-    if recovery_crash_after is not None:
-        label = _recovery_death_label(label, f"recovery died after commit {recovery_crash_after}")
-    if recovery_crash_after_call is not None:
-        label = _recovery_death_label(label, f"recovery died after external call {recovery_crash_after_call}")
-    crashing_recovery = label != scenario.label
+    label = scenario.label if recovery_crash is None else recovery_crash.label_for(scenario.label)
     with entered_binding(history.arrange) as handle:
         expected = history.expected_for(handle)
         midpoint = history.expected_at_fault.get(label)
         expected_midway = midpoint(handle) if callable(midpoint) else midpoint
         before = history.observe(handle)
         midway: Any = before
-        recovery_commits = 0
-        recovery_calls = 0
-        recovery_exercised: tuple[int, ...] = ()
+        recovery = _RecoveryPass()
         with delivery.session() as session:
             with _worker(history, scenario.crash_after, scenario.crash_after_call, scenario.inject) as worker:
                 _execute_in_worker(
@@ -779,55 +845,26 @@ def _run(
                 commits, calls = worker.commits, worker.calls
                 exercised = _exercised_indices(history.external_calls, worker.seams)
                 counts = {family.counted: worker.count(family) for family in _FAULT_FAMILIES}
-                interrupted = worker.dead or bool(worker.injected_failures) or scenario.lose
-                if crashing_recovery and (scenario.crash_after or scenario.crash_after_call or scenario.inject):
-                    assert interrupted, (
+                transition_fault = worker.dead or bool(worker.injected_failures)
+                interrupted = transition_fault or scenario.lose
+                if recovery_crash is not None and scenario.expects_transition_fault:
+                    # Invariant: a double-fault replay must reproduce the original transition fault
+                    # before crashing recovery, otherwise it silently exercises a different history.
+                    assert transition_fault, (
                         f"{delivery.name}: handoff {history.name!r} — {label} did not reproduce the transition fault"
                     )
             if scenario.lose:
                 session.lose()
-            if not crashing_recovery:
-                midway = history.observe(handle)
-                if label in history.expected_at_fault:
-                    assert_expected_outcome(
-                        f"{delivery.name}: handoff {history.name!r} — {label} before recovery",
-                        expected_midway,
-                        midway,
-                    )
+            if recovery_crash is None:
+                midway = _observe_midpoint(delivery, history, handle, label, expected_midway)
             if not scenario.lose:
                 session.deliver()
             if history.crash_recovery:
-                with _worker(
-                    history,
-                    recovery_crash_after,
-                    recovery_crash_after_call,
-                    None,
-                    seams=(*history.external_calls, *history.recovery_external_calls),
-                    include_fault_families=False,
-                ) as rec_worker:
-                    _execute_in_worker(
-                        lambda: _invoke_recovery(session, delivery, history),
-                        rec_worker,
-                        subject=f"recovery of handoff {history.name!r}",
-                    )
-                    recovery_commits = rec_worker.commits
-                    recovery_calls = rec_worker.calls
-                    recovery_exercised = _exercised_indices(history.recovery_external_calls, rec_worker.seams)
-                    if crashing_recovery:
-                        assert rec_worker.dead, (
-                            f"{delivery.name}: handoff {history.name!r} — {label} never reached the recovery crash "
-                            "boundary on replay"
-                        )
-                        interrupted = True
-                if crashing_recovery:
-                    midway = history.observe(handle)
-                    if label in history.expected_at_fault:
-                        assert_expected_outcome(
-                            f"{delivery.name}: handoff {history.name!r} — {label} before recovery",
-                            expected_midway,
-                            midway,
-                        )
-            if not history.crash_recovery or crashing_recovery:
+                recovery = _run_recovery_pass(session, delivery, history, label, recovery_crash)
+                if recovery_crash is not None:
+                    interrupted = True
+                    midway = _observe_midpoint(delivery, history, handle, label, expected_midway)
+            if not history.crash_recovery or recovery_crash is not None:
                 _invoke_recovery(session, delivery, history)
         return HistoryRun(
             label=label,
@@ -839,9 +876,9 @@ def _run(
             calls=calls,
             exercised=exercised,
             interrupted=interrupted,
-            recovery_commits=recovery_commits,
-            recovery_calls=recovery_calls,
-            recovery_exercised=recovery_exercised,
+            recovery_commits=recovery.commits,
+            recovery_calls=recovery.calls,
+            recovery_exercised=recovery.exercised,
             **counts,
         )
 
@@ -1011,9 +1048,9 @@ def _run_recovery_crash_histories(
     extra: list[HistoryRun] = []
     for scenario, base in base_runs:
         for commit in range(1, base.recovery_commits + 1):
-            extra.append(_run(delivery, history, scenario, recovery_crash_after=commit))
+            extra.append(_run(delivery, history, scenario, recovery_crash=_RecoveryCrash(crash_after=commit)))
         for call in range(1, base.recovery_calls + 1):
-            extra.append(_run(delivery, history, scenario, recovery_crash_after_call=call))
+            extra.append(_run(delivery, history, scenario, recovery_crash=_RecoveryCrash(crash_after_call=call)))
     return extra
 
 

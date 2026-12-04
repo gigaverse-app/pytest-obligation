@@ -29,6 +29,7 @@ from pytest_obligation.crash_histories import (
     Delivery,
     ExternalCall,
     HandoffHistory,
+    HistoriesDiverged,
     assert_crash_at_every_commit_converges,
     assert_histories_converge,
     assert_pinned_outcomes,
@@ -266,3 +267,22 @@ def test_crash_during_recovery_converges_on_postgresql() -> None:
     notify_runs = crash_histories(ref.NOTIFYING_ONCE_DELIVERY, notify)
     assert any("recovery died after external call 1" in run.label for run in notify_runs)
     assert_histories_converge(notify.name, notify_runs)
+
+
+def test_crash_during_recovery_catches_stranding_claim_on_postgresql() -> None:
+    # Two-commit recovery on real PostgreSQL: commit 1 writes reconciliation_claimed_at and
+    # commit 2 advances REQUESTED -> RUNNING. Killing recovery after commit 1 via
+    # django_worker_killer must strand the non-reclaiming claim.
+    history = _history(ref.classify_retryable_failure_atomically).model_copy(update={"crash_recovery": True})
+    with pytest.raises(
+        HistoriesDiverged,
+        match=r"'recovery died after commit 1': \('retryable_failed', \('requested',\)\)",
+    ):
+        _converges(ref.SPLIT_STRANDING_RECOVERY_DELIVERY, history)
+
+
+def test_crash_during_recovery_reclaiming_claim_converges_on_postgresql() -> None:
+    # Matching positive control: lease-expiring claim in commit 1 is reclaimed on the next
+    # clean recovery pass after django_worker_killer aborts recovery at commit 1.
+    history = _history(ref.classify_retryable_failure_atomically).model_copy(update={"crash_recovery": True})
+    _converges(ref.SPLIT_RECLAIMING_RECOVERY_DELIVERY, history)

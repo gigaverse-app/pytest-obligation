@@ -25,6 +25,7 @@ from pytest_obligation.crash_histories import (
     assert_pinned_outcomes,
 )
 from pytest_obligation.host import Host, hosted
+from pytest_obligation.models import ObligationContractDesignError
 from pytest_obligation.references import in_memory_handoffs as ref
 
 
@@ -437,8 +438,6 @@ def test_crash_during_recovery_reuses_transition_external_calls_during_recovery(
 
 
 def test_crash_during_recovery_design_errors_and_positive_controls(ledger_host: Host) -> None:
-    from pytest_obligation.models import ObligationContractDesignError
-
     with pytest.raises(ObligationContractDesignError, match="without crash_recovery=True"):
         _retry(ref.fail_with_atomic_handoff).model_copy(
             update={"recovery_external_calls": (ExternalCall(ref.RECIPIENT, "notify"),)}
