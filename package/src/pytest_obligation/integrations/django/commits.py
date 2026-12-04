@@ -313,11 +313,8 @@ def django_worker_killer(
     resolved_aliases = _resolve_aliases(aliases)
     targets = tuple(connections[alias] for alias in resolved_aliases)
     worker = DjangoWorker(targets, kill_after)
-    pending_by_alias = {target.alias: _PendingWrites() for target in targets}
 
-    def make_commit(alias: str, original_commit: Callable[[], Any]) -> Callable[[], Any]:
-        pending = pending_by_alias[alias]
-
+    def make_commit(pending: _PendingWrites, original_commit: Callable[[], Any]) -> Callable[[], Any]:
         def commit() -> Any:
             worker.refuse_if_dead()
             summary, site = pending.flush()
@@ -327,37 +324,39 @@ def django_worker_killer(
 
         return commit
 
-    def make_rollback(alias: str, original_rollback: Callable[[], Any]) -> Callable[[], Any]:
-        pending = pending_by_alias[alias]
-
+    def make_rollback(pending: _PendingWrites, original_rollback: Callable[[], Any]) -> Callable[[], Any]:
         def rollback() -> Any:
             pending.clear()
             return original_rollback()
 
         return rollback
 
-    def statement(execute: Callable[..., Any], sql: str, params: Any, many: bool, context: dict[str, Any]) -> Any:
-        if worker.dead and leading_keyword(sql) == "ROLLBACK":
-            # Unwinding savepoints after a death mid-transaction: the server would roll back anyway.
-            return execute(sql, params, many, context)
-        worker.refuse_if_dead()
-        # Outside a transaction a write commits by itself; inside one, only a SQL COMMIT is a boundary,
-        # and the transaction stays its owner's (a rollback must still roll back).
-        result, committed = execute_reporting_autocommit_write(execute, sql, params, many, context)
-        pending = pending_by_alias[context["connection"].alias]
-        keyword = leading_keyword(sql)
-        if committed:
-            if keyword in {"COMMIT", "END"}:
-                summary, site = pending.flush()
-                worker.committed(provenance=_commit_provenance(summary, site))
-            else:
-                summary = statement_summary(sql, context["cursor"])
-                worker.committed(provenance=_commit_provenance(summary))
-        elif not pending.apply_control(sql, keyword):
-            write = row_write(sql, context["cursor"])
-            if write is not None:
-                pending.record(str(write), lambda: capture_call_site(production_packages()))
-        return result
+    def make_statement(
+        pending: _PendingWrites,
+    ) -> Callable[[Callable[..., Any], str, Any, bool, dict[str, Any]], Any]:
+        def statement(execute: Callable[..., Any], sql: str, params: Any, many: bool, context: dict[str, Any]) -> Any:
+            if worker.dead and leading_keyword(sql) == "ROLLBACK":
+                # Unwinding savepoints after a death mid-transaction: the server would roll back anyway.
+                return execute(sql, params, many, context)
+            worker.refuse_if_dead()
+            # Outside a transaction a write commits by itself; inside one, only a SQL COMMIT is a boundary,
+            # and the transaction stays its owner's (a rollback must still roll back).
+            result, committed = execute_reporting_autocommit_write(execute, sql, params, many, context)
+            keyword = leading_keyword(sql)
+            if committed:
+                if keyword in {"COMMIT", "END"}:
+                    summary, site = pending.flush()
+                    worker.committed(provenance=_commit_provenance(summary, site))
+                else:
+                    summary = statement_summary(sql, context["cursor"])
+                    worker.committed(provenance=_commit_provenance(summary))
+            elif not pending.apply_control(sql, keyword):
+                write = row_write(sql, context["cursor"])
+                if write is not None:
+                    pending.record(str(write), lambda: capture_call_site(production_packages()))
+            return result
+
+        return statement
 
     completed_normally = False
     try:
@@ -365,12 +364,13 @@ def django_worker_killer(
             stack.enter_context(_watching_unobserved(worker, resolved_aliases))
             mp = stack.enter_context(pytest.MonkeyPatch.context())
             for target in targets:
-                stack.enter_context(target.execute_wrapper(statement))
+                pending = _PendingWrites()
+                stack.enter_context(target.execute_wrapper(make_statement(pending)))
                 # Observe the effective method, including an adopter's instance
                 # override. Restoring the dictionary key preserves its exact binding
                 # or absence; setattr would leave a bound method shadowing the class.
-                mp.setitem(vars(target), "commit", make_commit(target.alias, target.commit))
-                mp.setitem(vars(target), "rollback", make_rollback(target.alias, target.rollback))
+                mp.setitem(vars(target), "commit", make_commit(pending, target.commit))
+                mp.setitem(vars(target), "rollback", make_rollback(pending, target.rollback))
             yield worker
             completed_normally = True
     finally:
