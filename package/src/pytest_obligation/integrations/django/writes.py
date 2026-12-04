@@ -10,7 +10,7 @@ like. Harness observers that must not miss a write classify it here.
 
 import re
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from django.db import connections
 from django.db.backends.postgresql.psycopg_any import is_psycopg3
@@ -37,7 +37,6 @@ _TRANSACTIONAL_STATEMENTS = frozenset({"SELECT", "WITH", "VALUES", "INSERT", "UP
 #: control run in a single-statement transaction so xid assignment decides cleanly,
 #: while procedures that may commit themselves run unwrapped and compare snapshots.
 _SELF_COMMITTING_STATEMENTS = frozenset({"DO"})
-_WRAPPABLE_PROCEDURE_LANGUAGES = frozenset({"sql", "plpgsql"})
 _PROCEDURE_CONTROL_TOKENS = re.compile(
     r"\b(?:COMMIT|ROLLBACK|ABORT|CALL|EXECUTE|DO|VACUUM|CONCURRENTLY)\b",
     re.IGNORECASE,
@@ -194,7 +193,7 @@ def execute_reporting_autocommit_write(
     _run(database, "BEGIN")
     try:
         result = execute(sql, params, many, context)
-        (wrote,) = _run(database, "SELECT pg_current_xact_id_if_assigned() IS NOT NULL", fetch=True)
+        (wrote,) = _run(database, "SELECT pg_current_xact_id_if_assigned() IS NOT NULL", fetch="one")
     except BaseException:
         _run(database, "ROLLBACK")
         raise
@@ -224,34 +223,33 @@ def _call_can_run_in_transaction(database: Any, sql: str, *, many: bool) -> bool
     if target is None:
         return False
     schema, name = target
+    # Guard pg_get_functiondef on wrappable languages because PostgreSQL raises
+    # an error if asked to deparse C or internal procedures.
+    query = (
+        "SELECT CASE WHEN l.lanname IN ('sql', 'plpgsql') "
+        "THEN pg_catalog.pg_get_functiondef(p.oid) END "
+        "FROM pg_catalog.pg_proc p "
+        "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
+    )
     if schema is None:
         rows = _run(
             database,
-            "SELECT l.lanname, pg_catalog.pg_get_functiondef(p.oid) "
-            "FROM pg_catalog.pg_proc p "
-            "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
-            "WHERE p.prokind = 'p' AND p.proname = %s AND pg_catalog.pg_function_is_visible(p.oid)",
+            f"{query}WHERE p.prokind = 'p' AND p.proname = %s AND pg_catalog.pg_function_is_visible(p.oid)",
             params=(name,),
-            fetch_all=True,
+            fetch="all",
         )
     else:
         rows = _run(
             database,
-            "SELECT l.lanname, pg_catalog.pg_get_functiondef(p.oid) "
-            "FROM pg_catalog.pg_proc p "
-            "JOIN pg_catalog.pg_language l ON l.oid = p.prolang "
-            "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+            f"{query}JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
             "WHERE p.prokind = 'p' AND p.proname = %s "
             "AND (n.nspname = %s OR (%s = 'pg_temp' AND n.oid = pg_catalog.pg_my_temp_schema()))",
             params=(name, schema, schema),
-            fetch_all=True,
+            fetch="all",
         )
     if not rows:
         return False
-    return all(
-        language in _WRAPPABLE_PROCEDURE_LANGUAGES and not _PROCEDURE_CONTROL_TOKENS.search(definition)
-        for language, definition in rows
-    )
+    return all(definition is not None and not _PROCEDURE_CONTROL_TOKENS.search(definition) for (definition,) in rows)
 
 
 def _execute_unwrapped_call(
@@ -262,17 +260,24 @@ def _execute_unwrapped_call(
     many: bool,
     context: dict[str, Any],
 ) -> tuple[Any, bool]:
-    """Run a CALL outside any outer transaction block and observe writes via snapshot xmax."""
+    """
+    Run a CALL outside any outer transaction block and observe writes via snapshot xmax.
+
+    Because PostgreSQL's ``xmax`` advances whenever any transaction allocates an xid on
+    the cluster, this check is conservative in the same direction as the xid probe: it
+    never misses a committed write, while a concurrent cluster write or a write followed
+    by an internal ``ROLLBACK`` may count an extra crash boundary.
+    """
     (before_xmax,) = _run(
         database,
         "SELECT pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())",
-        fetch=True,
+        fetch="one",
     )
     result = execute(sql, params, many, context)
     (after_xmax,) = _run(
         database,
         "SELECT pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())",
-        fetch=True,
+        fetch="one",
     )
     return result, after_xmax != before_xmax
 
@@ -282,8 +287,7 @@ def _run(
     sql: str,
     *,
     params: tuple[Any, ...] | None = None,
-    fetch: bool = False,
-    fetch_all: bool = False,
+    fetch: Literal["one", "all"] | None = None,
 ) -> Any:
     """
     One statement on the raw driver connection, through a DB-API cursor.
@@ -293,9 +297,9 @@ def _run(
     """
     with database.cursor() as cursor:
         cursor.execute(sql, params) if params is not None else cursor.execute(sql)
-        if fetch_all:
+        if fetch == "all":
             return cursor.fetchall()
-        return cursor.fetchone() if fetch else None
+        return cursor.fetchone() if fetch == "one" else None
 
 
 def row_write(sql: str, cursor: Any) -> RowWrite | None:

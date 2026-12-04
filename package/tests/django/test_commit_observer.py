@@ -114,9 +114,9 @@ def test_literal_liveness_check_skips_transaction_probe(monkeypatch: pytest.Monk
     probed: list[str] = []
     original_run = writes._run
 
-    def spy_run(database: Any, sql: str, *, fetch: bool = False) -> Any:
+    def spy_run(database: Any, sql: str, **kwargs: Any) -> Any:
         probed.append(sql)
-        return original_run(database, sql, fetch=fetch)
+        return original_run(database, sql, **kwargs)
 
     monkeypatch.setattr(writes, "_run", spy_run)
     with django_worker_killer(None) as worker, connection.cursor() as cursor:
@@ -336,6 +336,18 @@ def test_a_self_committing_called_procedure_counts_as_a_commit() -> None:
             cursor.execute("CALL due_work_harness_two_step(%s)", [pk])
         assert _status(pk) == Status.COMPLETE
         assert worker.commits == 1
+
+
+def test_a_self_committing_read_only_called_procedure_does_not_count_as_a_commit() -> None:
+    pk = _running()
+    with _procedure(
+        "due_work_harness_noop_commit()",
+        "LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; COMMIT; PERFORM 2; END $$",
+    ):
+        with django_worker_killer(None) as worker, connection.cursor() as cursor:
+            cursor.execute("CALL due_work_harness_noop_commit()")
+        assert _status(pk) == Status.RUNNING
+        assert worker.commits == 0
 
 
 def test_a_called_procedure_inside_the_callers_transaction_is_not_a_separate_commit() -> None:
