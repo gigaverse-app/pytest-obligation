@@ -30,7 +30,8 @@ _NON_USER_FRAME_PREFIXES = (
 )
 
 
-def _matches_prefix(module: str, prefixes: Collection[str]) -> bool:
+def module_in_packages(module: str, prefixes: Collection[str]) -> bool:
+    """Return True when ``module`` equals or lives beneath one of ``prefixes``."""
     return any(module == prefix or module.startswith(f"{prefix}.") for prefix in prefixes)
 
 
@@ -59,16 +60,16 @@ def capture_call_site(
         if (
             production_packages
             and module
-            and not _matches_prefix(module, _HARNESS_FRAME_PREFIXES)
-            and not _matches_prefix(module, skip_prefixes)
-            and _matches_prefix(module, production_packages)
+            and not module_in_packages(module, _HARNESS_FRAME_PREFIXES)
+            and not module_in_packages(module, skip_prefixes)
+            and module_in_packages(module, production_packages)
         ):
             return _format_frame(frame, module)
         if (
             fallback is None
             and module
-            and not _matches_prefix(module, _NON_USER_FRAME_PREFIXES)
-            and not _matches_prefix(module, skip_prefixes)
+            and not module_in_packages(module, _NON_USER_FRAME_PREFIXES)
+            and not module_in_packages(module, skip_prefixes)
         ):
             fallback = _format_frame(frame, module)
         frame = frame.f_back
