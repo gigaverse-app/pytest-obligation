@@ -205,8 +205,11 @@ def worker_history(
     ends a run whose task was lost without recording anything, such as a task
     with ``ignore_result``. A run reports status 1 when its fault happened, so
     a stage the task never reached is caught as a history that was never
-    interrupted. ``broker_url`` is the worker's Redis broker, which
-    :data:`BROKER_FULL` fills and the test process restores.
+    interrupted. A faulted run waits up to ``timeout`` for its injection marker
+    before checking settlement. A missing injection returns status zero after
+    that window. A marker first seen during settlement or shutdown fails the run.
+    ``broker_url`` is the worker's Redis broker, which :data:`BROKER_FULL` fills
+    and the test process restores.
 
     ``env`` is added to the worker's environment; pass a callable to compute it
     each time a worker starts, for values only a running test knows, such as
@@ -271,22 +274,16 @@ def worker_history(
                 with broker_restored(broker_url) if fault == BROKER_FULL and broker_url else nullcontext():
                     handle = send()
                     if fault is not None:
-                        # OBSERVE the work as the fault left it, before the worker's main process can replace a
-                        # lost pool child and run a requeued task again: that is recovery too, inside the run.
-                        # The worker marks the fault, or the task's first execution finishing without it. The
-                        # default settled check asks the worker over the broker and can block for a second, long
-                        # enough to miss that moment, so only a settled the history gives is read here as well.
-                        wait_until(
-                            lambda: (
-                                fault_happened(marker)
-                                or _ran(marker).exists()
-                                or (settled is not None and settled(handle))
-                            ),
-                            timeout=timeout,
-                            what=f"{name}: the task did not settle",
-                            poll=0.01,
-                        )
-                        if fault_happened(marker):
+                        # Only the injection marker identifies this boundary. In a chord
+                        # an earlier header can finish before the last header publishes
+                        # the body. Even a ready result can precede a task's postrun hook.
+                        deadline = time.monotonic() + timeout
+                        while not fault_happened(marker):
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            time.sleep(min(0.01, remaining))
+                        else:
                             sampled = (handle, 1, observe(handle))
                     elif settled is None:
                         # An idle worker proves nothing until the task has run: the broker can hand a message
@@ -329,7 +326,7 @@ def worker_history(
 
 
 def _ran(marker: Path) -> Path:
-    """Created by the worker when the task's first execution finished without reaching its fault."""
+    """Evidence that at least one execution of the named task reached postrun."""
     return marker.with_name(f"{marker.name}.ran")
 
 
