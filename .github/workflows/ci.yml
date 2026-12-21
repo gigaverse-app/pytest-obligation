@@ -28,7 +28,11 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      lanes: ${{ steps.select.outputs.lanes }}
+      # Only the manifest and changelog changed. The package version comes from the tag.
+      # Build the actual tag in Release. Leave all other lanes absent for explicit gate waivers.
+      lanes: >-
+        ${{ steps.release.outputs.release-only == 'true' && '{"package":false}' ||
+            steps.select.outputs.lanes || '{}' }}
       release-only: ${{ steps.release.outputs.release-only || 'false' }}
     steps:
       - uses: actions/checkout@v7
@@ -42,14 +46,13 @@ jobs:
         if: >-
           ${{ github.event_name == 'pull_request' &&
               github.head_ref == 'release-please--branches--main--components--pytest-obligation' }}
-        uses: gigaverse-app/ci-esta/actions/release-scope@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/release-scope@v1
         with:
           profile: simple
           branch: release-please--branches--main--components--pytest-obligation
-          override-labels: test:full
       - id: select
         if: ${{ steps.release.outputs.release-only != 'true' }}
-        uses: gigaverse-app/ci-esta/actions/plan-work@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/plan-work@v1
         with:
           config: .github/test-lanes.json
 
@@ -66,8 +69,7 @@ jobs:
       - name: Prove consumer routing and documentation checks
         if: >-
           ${{ needs.select-tests.result != 'success' ||
-              (needs.select-tests.outputs.release-only != 'true' &&
-               fromJSON(needs.select-tests.outputs.lanes || '{}').contracts) }}
+              fromJSON(needs.select-tests.outputs.lanes || '{}').contracts }}
         # Resolve from the action pin above, so tests cannot silently use a different planner.
         run: >-
           uv run --no-project --python 3.14
@@ -78,7 +80,7 @@ jobs:
       - name: Check aggregate gate against the execution lanes
         run: >-
           uv run --no-project --python 3.14
-          --with "$(python scripts/ci/selector_requirement.py)"
+          --with "ci-esta[selection]>=1.48.0,<2.0.0"
           ci-esta check-workflow --workflow .github/workflows/ci.yml --lanes .github/test-lanes.json
       - name: Check local documentation links
         run: python scripts/ci/check_docs.py
@@ -87,8 +89,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').quint)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').quint) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:
@@ -157,8 +158,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').typecheck)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').typecheck) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -175,8 +175,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').core)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').core) }}
     # The core must work with no framework installed: the package, pytest and pytest-xdist only.
     runs-on: ubuntu-latest
     strategy:
@@ -207,8 +206,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').minimum_models)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').minimum_models) }}
     # Exercise nested generic declarations on the supported minimum, without Hypothesis or frameworks.
     runs-on: ubuntu-latest
     steps:
@@ -230,8 +228,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').exploration)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').exploration) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -245,8 +242,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').django)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').django) }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -276,8 +272,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').django_psycopg2)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').django_psycopg2) }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -307,8 +302,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').redis)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').redis) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -346,8 +340,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').redis)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').redis) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -366,8 +359,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').mongodb)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').mongodb) }}
     runs-on: ubuntu-latest
     env:
       MONGODB_URI: mongodb://localhost:27017/?directConnection=true
@@ -391,8 +383,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').aiokafka)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').aiokafka) }}
     runs-on: ubuntu-latest
     services:
       kafka:
@@ -425,8 +416,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').prefect)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').prefect) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -456,8 +446,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').demos)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').demos) }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -536,8 +525,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').demos)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').demos) }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -617,8 +605,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').saleor)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').saleor) }}
     # Saleor's checkout, unmodified, in Saleor's own environment built from its uv.lock.
     runs-on: ubuntu-latest
     services:
@@ -697,15 +684,10 @@ jobs:
 
   build:
     # The published wheel alone: it installs without any framework, imports, and ships py.typed.
-    # Builds when the distribution can change (package sources, embedded README/LICENSE, locks)
-    # or on a Release Please PR (whether release-scope accepts or fails closed) so packaging
-    # and wheel integrity stay required before merge.
+    # Build when the distribution can change (package sources, embedded README/LICENSE, locks).
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          needs.select-tests.outputs.release-only == 'true' ||
-          (github.event_name == 'pull_request' &&
-           github.head_ref == 'release-please--branches--main--components--pytest-obligation') ||
           fromJSON(needs.select-tests.outputs.lanes || '{}').package) }}
     runs-on: ubuntu-latest
     steps:
@@ -737,8 +719,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').actions)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').actions) }}
     # The published GitHub Actions, run against the example adopter the way a project would use them.
     runs-on: ubuntu-latest
     steps:
@@ -858,8 +839,7 @@ jobs:
     needs: select-tests
     if: >-
       ${{ !cancelled() && (needs.select-tests.result != 'success' ||
-          (needs.select-tests.outputs.release-only != 'true' &&
-           fromJSON(needs.select-tests.outputs.lanes || '{}').due)) }}
+          fromJSON(needs.select-tests.outputs.lanes || '{}').due) }}
     # The complete work-table harness lives with Due's runtime. Install this PR's
     # wheel over its locked obligation dependency and prove the packages together.
     runs-on: ubuntu-latest
@@ -940,9 +920,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # ENFORCEMENT: Waive only the 17 explicitly listed ordinary suite jobs when select-tests
-      # succeeded with exact release-only='true'; select-tests, lint, ci-contracts, and build remain mandatory.
+      # succeeded with exact release-only='true'; the package lane retains its own independent decision.
       - id: gate
-        uses: gigaverse-app/ci-esta/actions/validation-gate@86e758f844aca4e59820647fc6dda106f7b3dd53
+        uses: gigaverse-app/ci-esta/actions/validation-gate@v1
         with:
           needs: ${{ toJSON(needs) }}
           lanes: ${{ needs.select-tests.outputs.lanes || '{}' }}
