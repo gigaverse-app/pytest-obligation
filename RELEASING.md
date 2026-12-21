@@ -7,7 +7,12 @@ application/demo suites. After a successful CI run on the current `main` head,
 Release Please opens or updates one release PR with the accumulated version and
 changelog. Leave that PR open until you are ready to publish.
 
-The release PR runs the same normal CI. Merging it authorizes publication:
+CI-esta verifies that only the root version manifest and changelog changed. These PRs
+skip lane planning and keep lint and workflow validation. The package derives its
+version from the tag, so Release builds and checks it after tagging. Any source edit,
+rerun, test override or stale comparison uses the usual lane planner.
+
+Merging the release PR authorizes publication:
 
 1. Normal CI tests the merged commit on `main`.
 2. `Release` runs after CI succeeds, creates `vX.Y.Z` and the GitHub release,

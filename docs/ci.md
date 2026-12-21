@@ -35,6 +35,7 @@ their readers.
 | Lock files, project/pytest configuration, `.python-version`, the planner job or the lane file | All lanes |
 | A job in `ci.yml` | The lanes that job runs; a comment changes nothing |
 | Publisher container requirements (`publish/requirements.txt`) | Action lane |
+| Verified first-attempt Release Please PR (root manifest and optional changelog only) | Skip lane planning. Lint, workflow and documentation checks remain required. Release builds the tagged package. |
 | Ordinary main push | Affected lanes, including zero runtime tests for unrelated prose |
 | Manual dispatch, rerun, `test:full` label, or missing history/planning proof | All lanes |
 
@@ -49,7 +50,11 @@ stays off here: whole-lane conformance uses the existing matrix/xdist strategy,
 and a scheduling change needs measurements first.
 
 Only planning, lint, `ci-esta check-workflow`, the local link check, the
-documentation site build and the `Validation gate` run on every PR. The link checker
+documentation site build and the `Validation gate` run on every PR. CI-esta's simple profile verifies the
+merge tree before planning. A rerun, test override, stale branch, API error or
+additional edit restores ordinary planning. The gate only waives skipped suite
+jobs on a successful classification. Failed and cancelled jobs still block.
+The link checker
 validates inline local Markdown file destinations, excluding fenced examples and
 template substitution fields. It does not validate remote URLs, anchors, HTML,
 or reference-style links. The `build` job follows the `package` lane: package
