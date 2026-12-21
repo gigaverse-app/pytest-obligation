@@ -7,7 +7,12 @@ application/demo suites. After a successful CI run on the current `main` head,
 Release Please opens or updates one release PR with the accumulated version and
 changelog. Leave that PR open until you are ready to publish.
 
-The release PR runs the same normal CI. Merging it authorizes publication:
+Verified first-attempt manifest/changelog-only release PRs skip repeating the
+ordinary test/conformance suites via `actions/release-scope` (`profile: simple`)
+and a native `validation-gate` waiver while keeping `lint`, `ci-contracts`, and
+`build` (wheel/sdist, Twine, metadata, and installed-wheel checks) mandatory;
+any source edit, rerun, `test:full` label, stale base, or classifier error fails
+closed to normal CI. Merging the release PR authorizes publication:
 
 1. Normal CI tests the merged commit on `main`.
 2. `Release` runs after CI succeeds, creates `vX.Y.Z` and the GitHub release,

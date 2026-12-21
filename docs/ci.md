@@ -35,6 +35,7 @@ their readers.
 | Lock files, project/pytest configuration, `.python-version`, the planner job or the lane file | All lanes |
 | A job in `ci.yml` | The lanes that job runs; a comment changes nothing |
 | Publisher container requirements (`publish/requirements.txt`) | Action lane |
+| Verified Release Please PR (`release-please--branches--main--components--pytest-obligation`, first-attempt `.release-please-manifest.json` + optional `CHANGELOG.md` only, no `test:*` override) | `release-scope` (`profile: simple`) skips `plan-work` and the 17 ordinary test/conformance lanes; `lint`, `ci-contracts` (workflow & link checks), `build` (wheel/sdist, Twine, metadata, and installed-wheel smoke), and `Validation gate` (with native release waiver) remain required |
 | Ordinary main push | Affected lanes, including zero runtime tests for unrelated prose |
 | Manual dispatch, rerun, `test:full` label, or missing history/planning proof | All lanes |
 
@@ -49,7 +50,13 @@ stays off here: whole-lane conformance uses the existing matrix/xdist strategy,
 and a scheduling change needs measurements first.
 
 Only planning, lint, `ci-esta check-workflow`, the local link check, the
-documentation site build and the `Validation gate` run on every PR. The link checker
+documentation site build and the `Validation gate` run on every PR. Verified
+first-attempt Release Please PRs (`profile: simple`) are classified early in
+`select-tests` by `actions/release-scope` before `plan-work`: they waive the 17
+ordinary suite jobs natively in `validation-gate` while keeping `lint`,
+`ci-contracts`, and `build` mandatory, and fail closed to normal `plan-work` CI
+on reruns, `test:full` / `test:*` overrides, stale branches, non-release edits,
+or API/classifier errors. The link checker
 validates inline local Markdown file destinations, excluding fenced examples and
 template substitution fields. It does not validate remote URLs, anchors, HTML,
 or reference-style links. The `build` job follows the `package` lane: package
